@@ -51,6 +51,22 @@
   GET  /storage-experiments/{sid}/steps/{n}         第 n 步状态（0 = 初始状态）
   POST /storage-experiments/{sid}/steps             执行一步 {step, valve_changes, pumps}
   POST /storage-experiments/{sid}/branch            从已完成步（或初始）开新实验，试另一种做法
+
+课堂堤门交接演示（配合独立运行的模拟控制台 python -m flood_sandbox.console）
+  POST /handoff-demos                               选冻结图开立演示（恰好四道四邻堤门，初态取自冻结图）
+  GET  /handoff-demos                               演示列表
+  GET  /handoff-demos/{did}                         演示详情（各门接管情况 + 每条指令受理/实际结果 + 控制台缓存门态）
+  POST /handoff-demos/{did}/handovers               老师指定某道门由某组接管 {request_id, gate, group_id}
+  GET  /handoff-demos/{did}/handovers               接管记录列表
+  GET  /handoff-demos/{did}/handovers/{rid}         单条接管（待确认/已确认原样可查）
+  POST /handoff-demos/{did}/commands                 学生以某次接管身份提交开关指令
+                                                    {request_id, gate, closed, handover_id}
+  GET  /handoff-demos/{did}/commands[?gate=]        指令列表（受理与实际结果）
+  GET  /handoff-demos/{did}/commands/{rid}          单条指令
+  POST /handoff-demos/{did}/sync                    与控制台对账：续推待确认交接/指令、拉实际门态与结果
+  POST /handoff/reconcile                           对全部交接演示立即对账
+  POST /handoff-demos/{did}/flood                   按控制台实际门态 + 冻结图其余边计算指定水位淹水格
+  GET  /handoff-demos/{did}/timeline                接管/送达/动作先后时间线（含控制台事件序号）
 """
 
 from __future__ import annotations
@@ -63,6 +79,7 @@ from typing import Any, Callable, Optional
 from .errors import FloodSandboxError, PlatformError
 from .platform import PayoutPlatform
 from .service import FloodService
+from .console_client import ConsoleClient
 
 
 def _json_default(obj: Any) -> Any:
@@ -200,6 +217,34 @@ class _Handler(BaseHTTPRequestHandler):
             ("POST", r"^/storage-experiments/(?P<sid>[^/]+)/branch$",
              lambda b, sid: s.branch_storage_experiment(
                  sid, b.get("from_step", 0), b.get("name"))),
+            # ------------------------------------------------------------ 课堂堤门交接
+            ("POST", r"^/handoff-demos$", lambda b: s.create_handoff_demo(
+                b.get("version"), b.get("gates"), b.get("name"))),
+            ("GET", r"^/handoff-demos$", lambda b: s.list_handoff_demos()),
+            ("POST", r"^/handoff/reconcile$", lambda b: s.reconcile_handoffs(None)),
+            ("GET", r"^/handoff-demos/(?P<did>[^/]+)$",
+             lambda b, did: s.get_handoff_demo(did)),
+            ("POST", r"^/handoff-demos/(?P<did>[^/]+)/handovers$",
+             lambda b, did: s.create_handoff(
+                 did, b.get("request_id"), b.get("gate"), b.get("group_id"))),
+            ("GET", r"^/handoff-demos/(?P<did>[^/]+)/handovers$",
+             lambda b, did: s.list_handoff_handovers(did)),
+            ("GET", r"^/handoff-demos/(?P<did>[^/]+)/handovers/(?P<rid>[^/]+)$",
+             lambda b, did, rid: s.get_handoff_handover(did, rid)),
+            ("POST", r"^/handoff-demos/(?P<did>[^/]+)/commands$",
+             lambda b, did: s.submit_handoff_command(
+                 did, b.get("request_id"), b.get("gate"), b.get("closed"),
+                 b.get("handover_id"))),
+            ("GET", r"^/handoff-demos/(?P<did>[^/]+)/commands$",
+             lambda b, did: s.list_handoff_commands(did, b.get("gate"))),
+            ("GET", r"^/handoff-demos/(?P<did>[^/]+)/commands/(?P<rid>[^/]+)$",
+             lambda b, did, rid: s.get_handoff_command(did, rid)),
+            ("POST", r"^/handoff-demos/(?P<did>[^/]+)/sync$",
+             lambda b, did: s.reconcile_handoffs(did)),
+            ("POST", r"^/handoff-demos/(?P<did>[^/]+)/flood$",
+             lambda b, did: s.flood_handoff_demo(did, b.get("water_level"))),
+            ("GET", r"^/handoff-demos/(?P<did>[^/]+)/timeline$",
+             lambda b, did: s.handoff_timeline(did)),
             ("GET", r"^/drills/(?P<did>[^/]+)/executions$",
              lambda b, did: s.list_drill_executions(did)),
             ("POST", r"^/admin/reconcile$", lambda b: s.reconcile()),
@@ -223,10 +268,16 @@ def build_server(
     host: str = "127.0.0.1",
     port: int = 8000,
     manual_platform: bool = False,
+    console_url: Optional[str] = None,
 ) -> tuple[ThreadingHTTPServer, FloodService, PayoutPlatform]:
-    """组装台端 + 服务 + HTTP 服务器，返回三者便于测试与优雅关闭。"""
+    """组装台端 + 服务 + HTTP 服务器，返回三者便于测试与优雅关闭。
+
+    ``console_url`` 指向独立运行的模拟控制台（``python -m flood_sandbox.console``）；
+    不传则交接演示接口仍可开立/受理，但需要控制台的步骤会给出明确的不可达提示。
+    """
     platform = PayoutPlatform(platform_db_path, auto_settle=not manual_platform)
-    service = FloodService(db_path, platform)
+    console_client = ConsoleClient(console_url) if console_url else None
+    service = FloodService(db_path, platform, console_client=console_client)
     _Handler.service = service
     _Handler.platform = platform
     httpd = ThreadingHTTPServer((host, port), _Handler)
@@ -242,13 +293,20 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--manual", action="store_true", help="出款台手动裁决模式（练习等待语义）")
+    parser.add_argument("--console-url", default="http://127.0.0.1:8010",
+                        help="课堂堤门交接模拟控制台地址（默认 http://127.0.0.1:8010；"
+                             "传空串可禁用交接控制台联动）")
     args = parser.parse_args()
 
+    console_url = args.console_url or None
     httpd, service, platform = build_server(
-        args.db, args.platform_db, args.host, args.port, args.manual
+        args.db, args.platform_db, args.host, args.port, args.manual,
+        console_url=console_url,
     )
     mode = "手动裁决" if args.manual else "自动出款"
-    print(f"积水沙盘服务已启动: http://{args.host}:{args.port} （出款台：{mode}）")
+    console_note = (f"；交接控制台={console_url}" if console_url
+                    else "；未配置交接控制台（--console-url 传空可禁用）")
+    print(f"积水沙盘服务已启动: http://{args.host}:{args.port} （出款台：{mode}{console_note}）")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

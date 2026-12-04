@@ -74,6 +74,9 @@ class PayoutPlatform:
 
     def close(self) -> None:
         with self._lock:
+            if getattr(self, "_closed", False):
+                return
+            self._closed = True
             self._conn.commit()
             self._conn.close()
 

@@ -66,6 +66,17 @@ python3 -m flood_sandbox.api --db sandbox.db --platform-db platform.db --port 80
 python3 examples/drill_walkthrough.py --port 8000
 ```
 
+课堂堤门交接演示需要两个进程（独立模拟控制台 + 带 `--console-url` 的沙盘服务），
+一键剧本（自动起控制台子进程、注入三类故障、中途重启控制台）：
+
+```bash
+python3 examples/handoff_walkthrough.py --sandbox-port 8020 --console-port 8021
+# 或分终端手动启动：
+python3 -m flood_sandbox.console --db gate_console.db --port 8010
+python3 -m flood_sandbox.api --db sandbox.db --platform-db platform.db --port 8000 \
+  --console-url http://127.0.0.1:8010
+```
+
 ## HTTP API 摘要
 
 | 方法 | 路径 | 说明 |
@@ -108,6 +119,21 @@ python3 examples/drill_walkthrough.py --port 8000
 | GET | `/storage-experiments/{sid}/steps/{n}` | 第 n 步状态（`0` 为初始状态） |
 | POST | `/storage-experiments/{sid}/steps` | 执行一步 `{step, valve_changes, pumps}` |
 | POST | `/storage-experiments/{sid}/branch` | 从已完成步（或初始）开新实验，试另一种做法 |
+| POST | `/handoff-demos` | 选冻结图开立课堂堤门交接演示（恰好四道四邻堤门，初态取自冻结图） |
+| GET | `/handoff-demos` | 交接演示列表 |
+| GET | `/handoff-demos/{did}` | 演示详情：每道门接管情况 + 每条指令受理/实际结果 + 控制台缓存门态 |
+| POST | `/handoff-demos/{did}/handovers` | 老师指定某道门由某组接管（带请求编号，待确认/已确认） |
+| GET | `/handoff-demos/{did}/handovers[/{rid}]` | 接管记录列表 / 单条（原样可查） |
+| POST | `/handoff-demos/{did}/commands` | 学生以某次接管身份提交开关指令（带请求编号） |
+| GET | `/handoff-demos/{did}/commands[/{rid}]` | 指令列表（可 `?gate=`）/ 单条受理与实际结果 |
+| POST | `/handoff-demos/{did}/sync` | 与模拟控制台对账：续推待确认交接/指令、拉实际门态与结果 |
+| POST | `/handoff/reconcile` | 对全部交接演示立即对账（服务启动时也自动执行） |
+| POST | `/handoff-demos/{did}/flood` | 按**控制台实际门态** + 冻结图其余边计算指定水位淹水格 |
+| GET | `/handoff-demos/{did}/timeline` | 接管/送达/动作先后时间线（含控制台全局事件序号） |
+
+> 交接演示还需要一个**独立运行的模拟控制台**进程（`python3 -m flood_sandbox.console`，
+> 自带 SQLite 与故障/管线控制接口），沙盘服务启动时用 `--console-url` 指向它。
+> 详见下文“堤门交接演示”一节。
 
 ## 疏散演练调度（涨水疏散逐拍方案）
 
@@ -347,23 +373,310 @@ curl -s localhost:8000/storage-experiments/STR-3/steps -d '{"step":2,
 `404 NotFoundError`；同号不同内容、跳步、同体内互泵、量杯自泵、超量取水、
 超容量/超最高水面等 `409 StateError`。
 
+## 堤门交接演示（课堂分组轮操 + 独立模拟控制台）
+
+几组学生轮流操纵教室里的模型堤门，上一组的开关指令可能卡在途中，老师仍要让
+下一组接手。这一层在既有沙盘 HTTP 服务上新增“课堂堤门交接演示”，并配套一个
+**可独立重启的模拟控制台**：
+
+- **沙盘服务**（`flood_sandbox.api`，本仓库既有 HTTP 服务）：老师/学生面对的
+  服务。负责选冻结图开立演示、受理接管请求与开关指令、保存请求编号与内容指纹、
+  记录“受理”和从控制台对账回来的“实际结果”，并用控制台实际门态跑既有淹水规则。
+- **模拟控制台**（`flood_sandbox.console`，独立进程 + 独立 SQLite + 自己的 HTTP
+  接口）：本场演示里每道门**实际开闭位置**的唯一事实源，保存接管任次、指令管线
+  与带全局序号的事件流水，内置三类链路故障与管线推进开关。
+- 两端**各存各的持久状态，只通过 HTTP/JSON 接口交互**（沙盘侧用
+  `flood_sandbox.console_client.ConsoleClient`，绝不打开控制台的 DB 文件）。
+  任一端重启后都能继续未定的交接、核对旧结果；控制台事件序号让“接管与动作的
+  先后”始终可解释。
+
+可复跑的完整剧本（自动起控制台子进程、中途杀掉再同端口/同 DB 重启）：
+
+```bash
+python3 examples/handoff_walkthrough.py                 # 默认端口 8020/8021
+python3 examples/handoff_walkthrough.py --sandbox-port 8030 --console-port 8031
+```
+
+### 领域规则（与题设一一对应）
+
+- 老师选**一张冻结图**开立演示，指定**恰好四道**四邻边堤门交给控制台
+  （每条边都必须是网格内四邻格；重复/非四邻/数量不对一律 `400`）。
+  四道門的**初始开闭严格取自冻结快照**（在 `versions.gates_json` 关闭边集合中即关）；
+  冻结图里其余关闭边整场原样保留，淹水计算时用“冻结关闭边 − 四道交接门
+  ＋ 控制台实际门态”作为封边集合。
+- 老师可多次指定某道门由哪个组接管；每次交接是一个带请求编号的**任次**
+  （控制台按门维护单调 `tenure_no` 与全局事件 `seq`）；**同一组日后可以再接手**，
+  但会生成新任次。
+- 学生提交开关指令时必须带 `handover_id`，表明自己是**哪一次接管**的操作方；
+  该接管必须属于同一道门且已被控制台确认。待确认交接不能用于提交指令（`409`）。
+- **受理与动作是两件事**：指令在沙盘落库即 `accepted`；沙盘随后尽力转发控制台，
+  转发失败/延迟/回执丢失都不影响受理记录，由即时状态采纳 + `sync`/启动对账收敛。
+- 控制台在**动作时刻**按“指令所属任次是否仍是该门当前任次”裁决：
+  - 是 → 真正改变门位，记 `acted`（含 `changed` 与动作事件序号）；
+  - 否（已被更新的接管取代，**哪怕新任次仍是同一小组**）→ 记
+    `rejected/tenure_superseded`，门不动；引用了控制台不存在的接管 →
+    `rejected/unknown_handover`。
+- 一次接管**确认成功后新组即可操作**，不必等之前滞留指令送达或动作：交接请求
+  与指令管线互不阻塞。旧指令若在交接前**已实际动作**，永远记 `success`，交接
+  基于门的实际位置继续（交接不重置门位）；其余旧指令在动作时失去资格。
+- 资格裁决按门独立：W 门的交接/滞留不影响 E/N/S 门的接管与已受理指令。
+- 控制台暂不可达时，交接在沙盘侧停在 `pending_confirmation`，任何视图都明确
+  `confirmed:false`，**不得宣称交接成功**；控制台恢复后 `sync`/启动对账用原
+  请求编号幂等续定。
+- 淹水查询 `POST /handoff-demos/{did}/flood` **实时取控制台当前实际门态**：
+  尚未动作的目标位置绝不参与计算；控制台取不到实际门态时返回 `503
+  ConsoleUnavailableError` 并明确中文告知，而不是用缓存/目标值冒充现实。
+- **请求编号契约**：交接与开关指令都由客户端提供 `request_id`（1–128 位
+  字母/数字/中文/`._-:`）。同号同内容重送返回原来的请求（响应带 `replayed:true`，
+  任次/动作序号不变、不产生第二条事件）；同号变更内容返回 `409 StateError`。
+  编号在各自表内全局为主键，跨演示复用同号但内容不同同样拒绝。
+
+### 状态词汇
+
+- 交接 `status`：`pending_confirmation`（已受理、待控制台确认）→
+  `confirmed`（控制台已登记任次，成功终态；记录不可变）。
+- 指令沙盘生命周期 `lifecycle`：
+  `waiting_delivery`（已受理未送达）→ `delivery_delayed`（控制台复现延迟送达，
+  暂存管道）→ `queued`（控制台已收到、待动作）→ `acted`（已实际动作，
+  `outcome=success`）／`rejected`（失去动作资格，`outcome=rejected`，带
+  `reject_reason`）／`result_unknown`（回执丢失或通信失败，`outcome=unknown`，
+  待对账）。每条指令同时有 `accepted:true` 与 `actual_result` 维度，便于老师
+  区分“受理了没有”和“实际结果如何”。
+- 控制台指令管线状态：`staged`（`in_transit` 延迟送达暂存）→ `queued`
+  （`received` 待动作）→ `acted` / `rejected`；所有转移写 `console_events`
+  （`demo_registered / handover_confirmed / command_received / command_action`，
+  `seq` 全局单调）。
+
+### 启动两个服务（两个终端）
+
+```bash
+# 终端 A：独立模拟控制台（自己的 SQLite，默认 127.0.0.1:8010）
+python3 -m flood_sandbox.console --db gate_console.db --host 127.0.0.1 --port 8010
+
+# 终端 B：沙盘服务，启动时告诉它控制台在哪（交接路由才可用）
+python3 -m flood_sandbox.api --db sandbox.db --platform-db platform.db --port 8000 \
+  --console-url http://127.0.0.1:8010
+```
+
+控制台是普通独立进程：`Ctrl+C` 优雅退出；直接再用同一 `--db` 启动即完成重启，
+门位/任次/管线/事件全部保留。测试里也用“关闭服务器实例 + 同端口重建”模拟进程
+重启（`tests/test_console.py::ConsoleHttpRestartTest`、
+`tests/test_handoff_api.py`）。
+
+### 接口用法（curl 复现完整课堂剧本）
+
+下面用 README 既有那张 5x3 通道图之外的**星形图**（5x5，中央池 `(2,2)`，
+W/E/N/S 四邻门，四条轴臂高程 0 直通外海，其余格高程 9；四门登记时默认关闭，
+冻结后初态全关；水位 1 时四门全关淹 8 个臂格、任一门开则中央池 `(2,2)` 进水）。
+
+```bash
+S=http://127.0.0.1:8000
+C=http://127.0.0.1:8010
+G='["1,2|2,2","2,2|3,2","2,1|2,2","2,2|2,3"]'
+
+# 0) 建图、登记四道堤门（默认关）、冻结 -> version=1
+curl -s $S/admin/map/init -H 'Content-Type: application/json' -d '{
+  "width":5,"height":5,"elevations":{
+    "0,0":9,"1,0":9,"2,0":0,"3,0":9,"4,0":9,
+    "0,1":9,"1,1":9,"2,1":0,"3,1":9,"4,1":9,
+    "0,2":0,"1,2":0,"2,2":0,"3,2":0,"4,2":0,
+    "0,3":9,"1,3":9,"2,3":0,"3,3":9,"4,3":9,
+    "0,4":9,"1,4":9,"2,4":0,"3,4":9,"4,4":9}}'
+for pair in '[[1,2],[2,2]]' '[[2,2],[3,2]]' '[[2,1],[2,2]]' '[[2,2],[2,3]]'; do
+  curl -s $S/admin/gates -H 'Content-Type: application/json' -d "{\"edge\":$pair}" >/dev/null
+done
+curl -s $S/admin/versions -H 'Content-Type: application/json' -d '{"note":"星形四邻图"}'
+
+# 1) 开立课堂演示（恰好四道；初态取自 V1 = 全关）-> HND-1
+curl -s $S/handoff-demos -H 'Content-Type: application/json' -d "{
+  \"version\":1,\"name\":\"三(2)班堤门交接\",\"gates\":$G}"
+
+# 2) 老师把 W 门交给第一组（请求编号 HO-W1）；控制台确认后才成功
+curl -s $S/handoff-demos/HND-1/handovers -H 'Content-Type: application/json' -d '{
+  "request_id":"HO-W1","gate":"1,2|2,2","group_id":"第一组"}'
+# -> {"request_id":"HO-W1","status":"confirmed","tenure_no":1,"console_seq":2,"confirmed":true,...}
+
+# 3) 第一组以 HO-W1 操作方身份提交“开 W”（CMD-1）；无故障时控制台当场动作
+curl -s $S/handoff-demos/HND-1/commands -H 'Content-Type: application/json' -d '{
+  "request_id":"CMD-1","gate":"1,2|2,2","closed":false,"handover_id":"HO-W1"}'
+# -> lifecycle=acted, outcome=success, actual_closed=false, changed=true, action_seq=4
+
+# 4) 按控制台实际门态查水位 1：W 已开 -> 中央池 (2,2) 在内，共 9 格
+curl -s $S/handoff-demos/HND-1/flood -H 'Content-Type: application/json' -d '{"water_level":1}'
+
+# 5) 复现“指令延迟送达”：控制台切入 delivery_delay，旧组 CMD-2（关 W）卡在暂存
+curl -s $C/console/admin/fault -H 'Content-Type: application/json' -d '{"kind":"delivery_delay"}'
+curl -s $S/handoff-demos/HND-1/commands -H 'Content-Type: application/json' -d '{
+  "request_id":"CMD-2","gate":"1,2|2,2","closed":true,"handover_id":"HO-W1"}'
+# -> 沙盘 200，lifecycle=delivery_delayed, delivery_state=staged
+curl -s $C/console/admin/queue                 # 控制台可见 staged=[CMD-2]
+
+# 6) 老师不等滞留指令，把 W 交给第二组 -> HO-W2 立即 confirmed（tenure_no=2）
+curl -s $S/handoff-demos/HND-1/handovers -H 'Content-Type: application/json' -d '{
+  "request_id":"HO-W2","gate":"1,2|2,2","group_id":"第二组"}'
+
+# 7) 推进控制台管线（先送达暂存、再按事件序动作裁决）
+curl -s $C/console/admin/pump -H 'Content-Type: application/json' -d '{"stage":"all"}'
+# CMD-2 -> rejected/tenure_superseded（门不动，W 仍开）；然后解除故障并对账
+curl -s $C/console/admin/fault -H 'Content-Type: application/json' -d '{"kind":"none"}'
+curl -s $S/handoff-demos/HND-1/sync -X POST    # 拉齐沙盘侧结论/实际门态
+
+# 8) 复现“收到指令但延迟动作”（E 门）：指令 queued 期间淹水查询仍按 E 实际关
+curl -s $S/handoff-demos/HND-1/handovers -H 'Content-Type: application/json' -d '{
+  "request_id":"HO-E","gate":"2,2|3,2","group_id":"第三组"}'
+curl -s $C/console/admin/fault -H 'Content-Type: application/json' -d '{"kind":"action_delay"}'
+curl -s $S/handoff-demos/HND-1/commands -H 'Content-Type: application/json' -d '{
+  "request_id":"CMD-E","gate":"2,2|3,2","closed":false,"handover_id":"HO-E"}'
+# -> lifecycle=queued, actual_closed=null
+curl -s $S/handoff-demos/HND-1/flood -H 'Content-Type: application/json' -d '{"water_level":1}'
+# -> gate_states 中 E 的 closed 仍为 true（目标“开”不是现实）
+curl -s $C/console/admin/pump -H 'Content-Type: application/json' -d '{"stage":"action"}'
+curl -s $C/console/admin/fault -H 'Content-Type: application/json' -d '{"kind":"none"}'
+curl -s $S/handoff-demos/HND-1/sync -X POST
+
+# 9) 复现“已经动作但回执丢失”（N 门）：提交后沙盘记 result_unknown，对账后 acted
+curl -s $S/handoff-demos/HND-1/handovers -H 'Content-Type: application/json' -d '{
+  "request_id":"HO-N","gate":"2,1|2,2","group_id":"第四组"}'
+curl -s $C/console/admin/fault -H 'Content-Type: application/json' -d '{"kind":"receipt_lost"}'
+curl -s $S/handoff-demos/HND-1/commands -H 'Content-Type: application/json' -d '{
+  "request_id":"CMD-N","gate":"2,1|2,2","closed":false,"handover_id":"HO-N"}'
+# -> lifecycle=result_unknown（控制台其实已 acted，可用 GET 控制台核对）
+curl -s $C/console/demos/HND-1/commands/CMD-N
+curl -s $C/console/admin/fault -H 'Content-Type: application/json' -d '{"kind":"none"}'
+curl -s $S/handoff-demos/HND-1/sync -X POST
+curl -s $S/handoff-demos/HND-1/commands/CMD-N   # -> acted/success
+
+# 10) 控制台不可达 -> 交接待确认；查询明确 503
+curl -s $C/console/admin/fault -H 'Content-Type: application/json' -d '{"kind":"down"}'
+curl -s $S/handoff-demos/HND-1/handovers -H 'Content-Type: application/json' -d '{
+  "request_id":"HO-S","gate":"2,2|2,3","group_id":"第五组"}'
+# -> 200 但 status=pending_confirmation, confirmed=false
+curl -s -o /dev/null -w '%{http_code}\n' $S/handoff-demos/HND-1/flood \
+  -H 'Content-Type: application/json' -d '{"water_level":1}'   # 503
+curl -s $C/console/admin/fault -H 'Content-Type: application/json' -d '{"kind":"none"}'
+# 也可以直接 kill 控制台进程再用同一 --db/--port 重启，然后：
+curl -s $S/handoff/reconcile -X POST           # 续定 HO-S、同步全部结果
+curl -s $S/handoff-demos/HND-1/handovers/HO-S # -> confirmed, tenure_no=1
+
+# 11) 查询接管情况 / 每条指令受理与实际结果 / 先后时间线
+curl -s $S/handoff-demos/HND-1                 # 详情：四门 current_handover + 全部 handovers/commands
+curl -s $S/handoff-demos/HND-1/handovers
+curl -s $S/handoff-demos/HND-1/commands
+curl -s "$S/handoff-demos/HND-1/commands?gate=2,2%7C3,2"   # 按门过滤（| 编码 %7C）
+curl -s $S/handoff-demos/HND-1/timeline        # 本地合并时间线 + 控制台未间断事件流水
+curl -s $C/console/demos/HND-1/events         # 控制台侧全局 seq 事件链（动作/接管先后）
+```
+
+幂等/冲突示例：
+
+```bash
+# 同号同内容重送 -> 原记录 + replayed:true（任次/action_seq 不变）
+curl -s $S/handoff-demos/HND-1/handovers -H 'Content-Type: application/json' -d '{
+  "request_id":"HO-W1","gate":"1,2|2,2","group_id":"第一组"}'
+# 同号变更内容 -> 409 StateError
+curl -i -s $S/handoff-demos/HND-1/handovers -H 'Content-Type: application/json' -d '{
+  "request_id":"HO-W1","gate":"1,2|2,2","group_id":"冒名组"}'
+```
+
+### 控制台 HTTP 接口（模拟控制面）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/health` | 存活检查（故障 `down` 时仍可用） |
+| POST | `/console/demos` | 登记/幂等取回演示与四门初态（同 demo_id 异内容 409） |
+| GET | `/console/demos/{did}` | 实际门态 `actual_gates`、每门当前任次、故障模式 |
+| POST | `/console/demos/{did}/handovers` | 确认一次接管 `{request_id,edge,group_id}`（同号幂等/异内容 409） |
+| POST | `/console/demos/{did}/commands` | 接收开关指令；延迟送达时回 `202` 且 `state=staged`，其余 200 |
+| GET | `/console/demos/{did}/commands[/{rid}]` | 指令管线记录（状态/实际位置/裁决原因/序号） |
+| POST | `/console/demos/{did}/commands/{rid}/process` | 手动处理一条 `queued` 指令 |
+| GET | `/console/demos/{did}/events` | 全局单调事件流水（接管/送达/动作/拒绝的先后） |
+| GET | `/console/admin/queue` | 当前 `staged` 与 `queued` 队列 |
+| POST | `/console/admin/fault` | 故障注入 `{"kind":"none|delivery_delay|action_delay|receipt_lost|down"}`（运行时内存态，重启清空） |
+| POST | `/console/admin/pump` | 推进管线 `{"stage":"delivery|action|all","limit":n}`，确定性 FIFO |
+
+故障语义与复现要点：
+
+- `delivery_delay`：新指令落 `console_commands` 但 `stage=in_transit/state=staged`，
+  不分配 received 序号、不动作；`pump delivery`（或 `all`）才送入控制核。
+- `action_delay`：指令正常送达（`queued` + `command_received` 事件）但不处理；
+  `pump action` / 单条 `process` 才按当前任次裁决并动作。
+- `receipt_lost`：指令照常落库并完成动作/裁决，提交后控制台回 `503
+  ConsoleReceiptLost`（模拟回执丢失）；沙盘把指令置 `result_unknown`，
+  `sync`/重启对账用 GET 原编号核对到终态，绝不重发新指令。
+- `down`：所有数据面接口回 `503`（沙盘侧交接停留待确认、淹水查询 503）；
+  管理面 `/console/admin/fault` 仍可解除，或直接重启控制台进程。
+
+### 持久化与重启对账
+
+- 沙盘库新增 `handoff_demos / handoff_handovers / handoff_commands` 三表；
+  控制台库有 `console_demos / console_gates / console_handovers /
+  console_commands / console_events`。两边都用 WAL + 单把线程锁，写操作在
+  各自锁内串行。
+- 沙盘 `FloodService` 启动时除既有出款台对账外，自动执行
+  `reconcile_handoffs()`：补登记未就绪演示 → 按时间序续推 `pending_confirmation`
+  交接 → 幂等补推 `waiting_delivery/delivery_delayed/result_unknown` 指令 →
+  拉取控制台快照与全部指令终态、刷新缓存实际门态。控制台不可达的演示记入
+  报告 `console_down` 并安全跳过；也可随时 `POST /handoff-demos/{id}/sync`
+  或 `POST /handoff/reconcile` 手动触发。
+- 控制台重启后：门位、任次号、指令状态、事件序号都在；`staged/queued`
+  管线可继续 pump，事件 seq 继续单调。沙盘重启后：请求记录、受理状态、已同步
+  结果原样可查，启动对账续定未定交接（`tests/test_handoff_service.py` 的
+  `test_sandbox_restart_resumes_pending_handover_and_keeps_results`）。
+
+### 并发
+
+所有沙盘交接写操作在 `FloodService` 同一把可重入锁 + 单个 SQLite 事务内完成；
+控制台侧同理（`GateConsole._lock`）。HTTP 层均为 `ThreadingHTTPServer`，
+并发的交接/指令/对账被各自串行化；请求编号主键 + 内容指纹保证重送与并发重试
+不会产生重复任次或重复动作。
+
 ## 测试
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-共 97 个测试覆盖：淹水几何与堤门、改图最后操作胜出与冻结快照隔离、凭据真实性校验、
-同格去重与 FIFO、无交集并行出款、迟到实付与明确拒绝后的发票权、撤回/更正、
-台端宕机/响应丢失/双端重启下的幂等对账；36 个演练测试；以及新增的 32 个蓄排实验
-测试（`tests/test_storage_service.py` 30 + `tests/test_storage_api.py` 2）：开立
-平衡与超限拒绝、冻结初始阀态、关阀切分留水、开阀合并混匀、泵送按“阀后泵前”快照
-比例、同体互泵/量杯自泵/超量取水/超容拒绝、吸口高度累计约束、泵入超最高水面拒绝、
-分数精确与逐来源守恒、步号幂等/跳步/异内容拒绝、任一历史步与初始查询、双分支比较
-两种抽法、并发串行化与双实例重启续算。
+共 130 个测试全部通过：原有 97 个覆盖淹水几何与堤门、改图最后操作胜出与冻结快照
+隔离、凭据真实性校验、同格去重与 FIFO、无交集并行出款、迟到实付与明确拒绝后的
+发票权、撤回/更正、台端宕机/响应丢失/双端重启下的幂等对账；36 个演练测试；
+32 个蓄排实验测试；以及本次新增的 33 个堤门交接测试（见下）。
 
 - `tests/test_storage_service.py`（30）：上述服务层规则与并发/重启；
 - `tests/test_storage_api.py`（2）：真实 HTTP 服务器上的老师完整流程与错误状态码。
+
+### 堤门交接测试明细（新增 33 个）
+
+```bash
+python3 -m unittest tests.test_console tests.test_handoff_service \
+  tests.test_handoff_api tests.test_handoff_walkthrough -v
+```
+
+- `tests/test_console.py`（16）：控制台组件自身——演示登记幂等/同号异内容冲突、
+  初态取自载荷、每门任次单调且同组可再接手、指令按当前任次裁决（旧任次/同组
+  前任指令拒绝且门不动、交接前已动作的旧指令保持成功）、三门独立、未知接管拒绝、
+  `delivery_delay/action_delay/receipt_lost/down` 四种故障的精确状态转移、
+  回执丢失后落库可查且重放不重复动作、SQLite 重启后队列/任次/事件续跑，以及
+  真实 HTTP 服务器同端口重启；
+- `tests/test_handoff_service.py`（14）：沙盘编排层（每个用例都起真实控制台
+  HTTP 服务 + 双 SQLite）——恰好四门/版本/邻接校验、初态取自指定冻结版、
+  非本场边沿用冻结图并继续封水、受理即动作的 happy path、淹水查询不认未动作
+  目标且控制台不可达抛 503、延迟送达 + 新交接不等旧指令 + 旧指令动作时
+  `tenure_superseded` + 事件先后断言、同组再接手前任指令失效、其他门独立、
+  回执丢失→`result_unknown`→对账 acted、请求编号幂等/跨演示同号异内容 409、
+  待确认交接禁止提交指令、**沙盘服务重启后续定待确认交接并核对旧结果**、
+  时间线合并与水位校验；
+- `tests/test_handoff_api.py`（2）：真实双 HTTP 服务器上的老师完整课堂剧本
+  （三种故障 + 幂等冲突状态码 + 控制台进程停机/同端口同 DB 重启续定 HO-S +
+  时间线序号连续）与错误码/按门过滤；
+- `tests/test_handoff_walkthrough.py`（1）：以子进程运行
+  `examples/handoff_walkthrough.py` 并断言退出码 0 与全部关键剧情节点。
+
+可复跑示例：
+
+```bash
+python3 examples/handoff_walkthrough.py --sandbox-port 8020 --console-port 8021  # 堤门交接完整演示
+python3 examples/storage_walkthrough.py --port 8012   # 蓄排实验完整演示
+```
 
 ### 演练测试明细
 

@@ -52,6 +52,7 @@ from .drill import (
     coerce_edge_key,
     solve_drill,
 )
+from .handoff import HandoffMixin
 
 # 租约状态：held=某个申请持有计费权（可能正在等待台端结果）；paid=已实付，终态
 LEASE_HELD = "held"
@@ -102,12 +103,15 @@ def _coerce_cell(raw: Any) -> tuple[int, int]:
     return normalize_cell(raw)
 
 
-class FloodService:
+class FloodService(HandoffMixin):
     """积水沙盘 + 保险练习的全部领域逻辑。线程安全（进程内一把可重入锁）。"""
 
-    def __init__(self, db_path: str, platform: PayoutPlatform):
+    def __init__(self, db_path: str, platform: PayoutPlatform, console_client=None):
         self.db_path = db_path
         self.platform = platform
+        # 课堂堤门交接演示的独立模拟控制台客户端；None 表示本服务未配置控制台
+        # （交接相关接口会给出明确的 503/配置提示，其余功能不受影响）。
+        self.console = console_client
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -115,9 +119,13 @@ class FloodService:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._init_schema()
+        self._init_handoff_schema()
         self._conn.commit()
         # 重启恢复：所有 inflight 指令与出款台对账；台端宕机则留待下一次 reconcile。
         self.reconcile()
+        # 堤门交接侧同样在启动时对账：续推待确认交接/未送达指令、核对控制台结果。
+        # 控制台不可达时报告 console_down 并安全跳过，不影响沙盘其余功能启动。
+        self.reconcile_handoffs()
 
     # ================================================================ 存储骨架
     def _init_schema(self) -> None:
@@ -295,6 +303,9 @@ class FloodService:
 
     def close(self) -> None:
         with self._lock:
+            if getattr(self, "_closed", False):
+                return
+            self._closed = True
             self._conn.commit()
             self._conn.close()
 
