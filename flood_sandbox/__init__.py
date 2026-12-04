@@ -15,6 +15,18 @@ from .errors import (
     PlatformError,
 )
 from .geometry import edge_key, compute_flooded, normalize_cell, normalize_edge
+from .drill import (
+    DrillProblem,
+    DrillPlanResult,
+    DrillTeam,
+    DrillBeat,
+    solve_drill,
+    coerce_edge_key,
+    MAX_GRID_SIZE,
+    MAX_BEATS,
+    MAX_OPERABLE_GATES,
+    MAX_TEAMS,
+)
 from .platform import PayoutPlatform
 from .service import FloodService
 
@@ -28,6 +40,16 @@ __all__ = [
     "compute_flooded",
     "normalize_cell",
     "normalize_edge",
+    "DrillProblem",
+    "DrillPlanResult",
+    "DrillTeam",
+    "DrillBeat",
+    "solve_drill",
+    "coerce_edge_key",
+    "MAX_GRID_SIZE",
+    "MAX_BEATS",
+    "MAX_OPERABLE_GATES",
+    "MAX_TEAMS",
     "PayoutPlatform",
     "FloodService",
 ]

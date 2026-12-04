@@ -30,6 +30,18 @@
   POST /admin/platform/settle   手动裁决台端 inflight 指令
   POST /admin/platform/fault    故障注入（down / lost / null）
   GET  /admin/platform/inflight 台端在途指令
+
+疏散演练调度
+  POST /drills                          开立演练（冻结版+道路+队伍+避难点+可操作门+逐拍水位/检修）
+  GET  /drills                          演练列表（下一待执行拍、状态）
+  GET  /drills/{did}                    演练详情（门态、队伍位置/入所、名额、拍条件、活动方案）
+  POST /drills/{did}/revise             修订未执行拍的水位/检修（立即停用原方案剩余指令）
+  GET  /drills/{did}/revisions          修订记录
+  POST /drills/{did}/plans              从当前状态求解最优逐拍方案（方案编号 PLN-n）
+  GET  /drills/{did}/plans              该演练的全部方案
+  GET  /plans/{pid}                     方案详情（逐拍门态/移动/入所指令 + 淹水预览）
+  POST /drills/{did}/execute            按 {plan_id, beat} 执行一拍（同方案同拍重送返回原结果）
+  GET  /drills/{did}/executions         已执行记录（按拍号）
 """
 
 from __future__ import annotations
@@ -144,6 +156,26 @@ class _Handler(BaseHTTPRequestHandler):
              lambda b, cid: s.correct_claim(cid, b["new_flooded"], b.get("water_level"))),
             ("GET", r"^/operations$", lambda b: s.list_operations(b.get("claim_id"))),
             ("GET", r"^/operations/(?P<oid>[^/]+)$", lambda b, oid: s.get_operation(oid)),
+            # ------------------------------------------------------------ 疏散演练
+            ("POST", r"^/drills$", lambda b: s.create_drill(
+                b.get("version"), b.get("roads", []), b.get("teams"), b.get("shelter"),
+                b.get("gates", []), b.get("beats"), b.get("name"))),
+            ("GET", r"^/drills$", lambda b: s.list_drills()),
+            ("GET", r"^/drills/(?P<did>[^/]+)$", lambda b, did: s.get_drill(did)),
+            ("POST", r"^/drills/(?P<did>[^/]+)/revise$",
+             lambda b, did: s.revise_drill_beats(
+                 did, b.get("updates") if b.get("updates") is not None else b.get("beats", []))),
+            ("GET", r"^/drills/(?P<did>[^/]+)/revisions$",
+             lambda b, did: s.list_drill_revisions(did)),
+            ("POST", r"^/drills/(?P<did>[^/]+)/plans$",
+             lambda b, did: s.create_drill_plan(did)),
+            ("GET", r"^/drills/(?P<did>[^/]+)/plans$",
+             lambda b, did: s.list_drill_plans(did)),
+            ("GET", r"^/plans/(?P<pid>[^/]+)$", lambda b, pid: s.get_plan(pid)),
+            ("POST", r"^/drills/(?P<did>[^/]+)/execute$",
+             lambda b, did: s.execute_drill_beat(did, b.get("plan_id"), b.get("beat"))),
+            ("GET", r"^/drills/(?P<did>[^/]+)/executions$",
+             lambda b, did: s.list_drill_executions(did)),
             ("POST", r"^/admin/reconcile$", lambda b: s.reconcile()),
             ("POST", r"^/admin/platform/settle$",
              lambda b: s.settle_operation(b["op_id"], b["status"], b.get("detail"))),

@@ -17,12 +17,24 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional, Sequence
 
 from .errors import NotFoundError, PlatformError, StateError, ValidationError
 from .geometry import compute_flooded, edge_key, normalize_cell, normalize_edge
 from .platform import FAILED, INFLIGHT, SUCCESS, PayoutPlatform
+from .drill import (
+    MAX_BEATS as DRILL_MAX_BEATS,
+    MAX_GRID_SIZE as DRILL_MAX_GRID,
+    MAX_OPERABLE_GATES as DRILL_MAX_GATES,
+    MAX_TEAMS as DRILL_MAX_TEAMS,
+    DrillBeat,
+    DrillProblem,
+    DrillTeam,
+    coerce_edge_key,
+    solve_drill,
+)
 
 # 租约状态：held=某个申请持有计费权（可能正在等待台端结果）；paid=已实付，终态
 LEASE_HELD = "held"
@@ -168,6 +180,76 @@ class FloodService:
                 amount INTEGER NOT NULL,
                 status TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+            -- ============================================================ 演练调度
+            CREATE TABLE IF NOT EXISTS drills (
+                drill_id TEXT PRIMARY KEY,
+                name TEXT,
+                version INTEGER NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                roads_json TEXT NOT NULL,
+                teams_config_json TEXT NOT NULL,
+                shelter_cell TEXT NOT NULL,
+                shelter_capacity INTEGER NOT NULL,
+                gates_json TEXT NOT NULL,
+                gate_initial_json TEXT NOT NULL,
+                next_beat INTEGER NOT NULL DEFAULT 0,
+                active_plan_id TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS drill_beats (
+                drill_id TEXT NOT NULL,
+                beat INTEGER NOT NULL,
+                water_level INTEGER NOT NULL,
+                maintenance_json TEXT NOT NULL,
+                PRIMARY KEY (drill_id, beat)
+            );
+            CREATE TABLE IF NOT EXISTS drill_team_state (
+                drill_id TEXT NOT NULL,
+                team_id TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                start_cell TEXT NOT NULL,
+                cell TEXT NOT NULL,
+                status TEXT NOT NULL,
+                entered_beat INTEGER,
+                PRIMARY KEY (drill_id, team_id)
+            );
+            CREATE TABLE IF NOT EXISTS drill_gate_state (
+                drill_id TEXT NOT NULL,
+                edge TEXT NOT NULL,
+                closed INTEGER NOT NULL,
+                PRIMARY KEY (drill_id, edge)
+            );
+            CREATE TABLE IF NOT EXISTS drill_plans (
+                plan_id TEXT PRIMARY KEY,
+                drill_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                start_beat INTEGER NOT NULL,
+                end_beat INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                feasible INTEGER NOT NULL,
+                last_entry_beat INTEGER,
+                new_last_entry_beat INTEGER,
+                switch_count INTEGER NOT NULL,
+                reason TEXT,
+                instructions_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS drill_executions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                drill_id TEXT NOT NULL,
+                plan_id TEXT NOT NULL,
+                beat INTEGER NOT NULL,
+                result_json TEXT NOT NULL,
+                executed_at TEXT NOT NULL,
+                UNIQUE (plan_id, beat)
+            );
+            CREATE TABLE IF NOT EXISTS drill_revisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                drill_id TEXT NOT NULL,
+                changes_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );
             """
         )
@@ -1019,3 +1101,721 @@ class FloodService:
             "paid_total": paid_total,
             "entries": entries,
         }
+
+    # ================================================================ 演练调度
+    # 领域规则与最优求解在 flood_sandbox.drill；这里负责持久化、逐拍执行、
+    # 修订停用、幂等重放与重启恢复。所有写操作都在 self._lock 内的单个事务里。
+    def _load_drill_row(self, drill_id: str) -> sqlite3.Row:
+        d = self._conn.execute("SELECT * FROM drills WHERE drill_id = ?", (drill_id,)).fetchone()
+        if d is None:
+            raise NotFoundError(f"演练 {drill_id} 不存在")
+        return d
+
+    @staticmethod
+    def _normalize_water(raw: Any, beat_index: int) -> int:
+        if not isinstance(raw, int) or isinstance(raw, bool):
+            raise ValidationError(f"第 {beat_index} 拍水位必须是整数")
+        return raw
+
+    def create_drill(
+        self,
+        version: int,
+        roads: Sequence[Any],
+        teams: Sequence[dict],
+        shelter: dict,
+        gates: Sequence[Any],
+        beats: Sequence[Any],
+        name: Optional[str] = None,
+    ) -> dict:
+        """开立一场疏散演练：选定冻结图、登记道路/队伍/避难点/可操作门/逐拍条件。
+
+        门的初始开闭一律取自冻结图快照（``versions.gates_json`` 里的关闭边集合）；
+        其余边（含未指定为本场可操作的冻结关闭边）在整场演练中保持原样。
+        """
+        with self._lock:
+            if not isinstance(version, int) or isinstance(version, bool):
+                raise ValidationError("version 必须是已冻结地图版本的整数编号")
+            vrow = self._conn.execute(
+                "SELECT * FROM versions WHERE version = ?", (version,)
+            ).fetchone()
+            if vrow is None:
+                raise NotFoundError(f"冻结版 {version} 不存在，请先 freeze_version")
+            width, height = vrow["width"], vrow["height"]
+            if width > DRILL_MAX_GRID or height > DRILL_MAX_GRID:
+                raise ValidationError(
+                    f"课堂规模最多 {DRILL_MAX_GRID}×{DRILL_MAX_GRID} 格，"
+                    f"冻结版 V{version} 为 {width}×{height}")
+            frozen_closed = set(json.loads(vrow["gates_json"]))
+
+            # ---- 演练道路（四邻边），规范键去重、保序
+            if not isinstance(roads, Sequence) or isinstance(roads, (str, bytes)):
+                raise ValidationError("roads 必须是边的列表")
+            road_keys: list[str] = []
+            road_endpoints: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {}
+            for raw in roads:
+                key, ep = coerce_edge_key(raw, width, height)
+                if key not in road_endpoints:
+                    road_endpoints[key] = ep
+                    road_keys.append(key)
+
+            # ---- 队伍
+            if not isinstance(teams, Sequence) or isinstance(teams, (str, bytes)) or not teams:
+                raise ValidationError("演练至少登记一支队伍")
+            if len(teams) > DRILL_MAX_TEAMS:
+                raise ValidationError(f"队伍最多 {DRILL_MAX_TEAMS} 支")
+            team_configs: list[dict] = []
+            seen_ids: set[str] = set()
+            for i, t in enumerate(teams):
+                if not isinstance(t, dict):
+                    raise ValidationError(f"第 {i + 1} 支队伍必须是对象 {{team_id?, start, size}}")
+                tid = t.get("team_id") or f"T{i + 1}"
+                if not isinstance(tid, str) or not tid.strip():
+                    raise ValidationError(f"第 {i + 1} 支队伍的 team_id 必须是非空字符串")
+                tid = tid.strip()
+                if tid in seen_ids:
+                    raise ValidationError(f"队伍编号重复: {tid}")
+                seen_ids.add(tid)
+                start = _coerce_cell(t.get("start"))
+                self._in_bounds(start, width, height)
+                size = t.get("size")
+                if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+                    raise ValidationError(f"队伍 {tid} 的人数 size 必须是正整数")
+                team_configs.append({"team_id": tid, "start": [start[0], start[1]], "size": size})
+
+            # ---- 避难点
+            if not isinstance(shelter, dict):
+                raise ValidationError("shelter 必须是对象 {cell, capacity}")
+            shelter_cell = _coerce_cell(shelter.get("cell"))
+            self._in_bounds(shelter_cell, width, height)
+            capacity = shelter.get("capacity")
+            if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity <= 0:
+                raise ValidationError("避难点容纳人数 capacity 必须是正整数")
+
+            # ---- 本场可操作堤门边（初始态取自冻结图）
+            if not isinstance(gates, Sequence) or isinstance(gates, (str, bytes)):
+                raise ValidationError("gates 必须是边的列表")
+            gate_keys: list[str] = []
+            for raw in gates:
+                item = raw["edge"] if isinstance(raw, dict) and "edge" in raw else raw
+                key, _ep = coerce_edge_key(item, width, height)
+                if key not in gate_keys:
+                    gate_keys.append(key)
+            if len(gate_keys) > DRILL_MAX_GATES:
+                raise ValidationError(f"本场可操作堤门最多 {DRILL_MAX_GATES} 道")
+            gate_initial = {g: (g in frozen_closed) for g in gate_keys}
+
+            # ---- 逐拍水位 + 检修安排（拍号即列表下标，从 0 开始）
+            if not isinstance(beats, Sequence) or isinstance(beats, (str, bytes)) or not beats:
+                raise ValidationError("beats 至少给出第 0 拍的水位")
+            if len(beats) > DRILL_MAX_BEATS:
+                raise ValidationError(f"拍数最多 {DRILL_MAX_BEATS} 拍（给出了 {len(beats)} 拍）")
+            beat_rows: list[tuple[int, int, list[str]]] = []
+            for i, b in enumerate(beats):
+                if isinstance(b, int) and not isinstance(b, bool):
+                    wl = b
+                    maintenance_raw: Sequence[Any] = []
+                elif isinstance(b, dict):
+                    wl = self._normalize_water(b.get("water_level"), i)
+                    maintenance_raw = b.get("maintenance") or []
+                    if not isinstance(maintenance_raw, Sequence) or isinstance(
+                            maintenance_raw, (str, bytes)):
+                        raise ValidationError(f"第 {i} 拍 maintenance 必须是边列表")
+                else:
+                    raise ValidationError(
+                        f"第 {i} 拍条件必须是整数水位或 {{water_level, maintenance}} 对象")
+                maintenance: list[str] = []
+                for m in maintenance_raw:
+                    mk, _ep = coerce_edge_key(m, width, height)
+                    if mk not in gate_keys:
+                        raise ValidationError(
+                            f"第 {i} 拍检修门 {mk} 不是本场登记的可操作堤门")
+                    if mk not in maintenance:
+                        maintenance.append(mk)
+                beat_rows.append((i, wl, maintenance))
+
+            drill_id = self._next_id("drill_counter", "DRL")
+            now = _utc_now()
+            self._conn.execute(
+                "INSERT INTO drills(drill_id, name, version, width, height, roads_json, "
+                "teams_config_json, shelter_cell, shelter_capacity, gates_json, "
+                "gate_initial_json, next_beat, active_plan_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)",
+                (drill_id, name, version, width, height,
+                 json.dumps(road_keys, ensure_ascii=False),
+                 json.dumps(team_configs, ensure_ascii=False),
+                 _cell_str(shelter_cell), capacity,
+                 json.dumps(gate_keys, ensure_ascii=False),
+                 json.dumps(gate_initial, ensure_ascii=False), now),
+            )
+            self._conn.executemany(
+                "INSERT INTO drill_beats(drill_id, beat, water_level, maintenance_json) "
+                "VALUES (?, ?, ?, ?)",
+                [(drill_id, b, wl, json.dumps(maint, ensure_ascii=False))
+                 for b, wl, maint in beat_rows],
+            )
+            self._conn.executemany(
+                "INSERT INTO drill_team_state(drill_id, team_id, size, start_cell, cell, "
+                "status, entered_beat) VALUES (?, ?, ?, ?, ?, 'active', NULL)",
+                [(drill_id, c["team_id"], c["size"],
+                  _cell_str((c["start"][0], c["start"][1])),
+                  _cell_str((c["start"][0], c["start"][1]))) for c in team_configs],
+            )
+            self._conn.executemany(
+                "INSERT INTO drill_gate_state(drill_id, edge, closed) VALUES (?, ?, ?)",
+                [(drill_id, g, 1 if gate_initial[g] else 0) for g in gate_keys],
+            )
+            self._conn.commit()
+            return self.get_drill(drill_id)
+
+    def _drill_view(self, d: sqlite3.Row) -> dict:
+        did = d["drill_id"]
+        road_keys = json.loads(d["roads_json"])
+        team_configs = json.loads(d["teams_config_json"])
+        beat_rows = self._conn.execute(
+            "SELECT beat, water_level, maintenance_json FROM drill_beats "
+            "WHERE drill_id = ? ORDER BY beat", (did,)).fetchall()
+        beat_views = [
+            {"beat": r["beat"], "water_level": r["water_level"],
+             "maintenance": json.loads(r["maintenance_json"])}
+            for r in beat_rows
+        ]
+        gate_now = {
+            r["edge"]: bool(r["closed"])
+            for r in self._conn.execute(
+                "SELECT edge, closed FROM drill_gate_state WHERE drill_id = ?", (did,))
+        }
+        gate_initial = json.loads(d["gate_initial_json"])
+        gate_views = [
+            {"edge": g, "closed": gate_now.get(g, False),
+             "initial_closed": bool(gate_initial.get(g, False))}
+            for g in json.loads(d["gates_json"])
+        ]
+        team_rows = {
+            r["team_id"]: r
+            for r in self._conn.execute(
+                "SELECT * FROM drill_team_state WHERE drill_id = ?", (did,))
+        }
+        teams: list[dict] = []
+        occupancy = 0
+        for cfg in team_configs:
+            r = team_rows[cfg["team_id"]]
+            if r["status"] == "sheltered":
+                occupancy += r["size"]
+            teams.append({
+                "team_id": cfg["team_id"],
+                "start": list(cfg["start"]),
+                "size": r["size"],
+                "cell": _parse_cell(r["cell"]),
+                "status": r["status"],
+                "entered_beat": r["entered_beat"],
+            })
+        h = len(beat_views)
+        cur = d["next_beat"]
+        exec_count = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM drill_executions WHERE drill_id = ?", (did,)
+        ).fetchone()["n"]
+        return {
+            "drill_id": did,
+            "name": d["name"],
+            "version": d["version"],
+            "width": d["width"],
+            "height": d["height"],
+            "roads": road_keys,
+            "teams": teams,
+            "shelter": {
+                "cell": _parse_cell(d["shelter_cell"]),
+                "capacity": d["shelter_capacity"],
+                "occupancy": occupancy,
+                "remaining": d["shelter_capacity"] - occupancy,
+            },
+            "gates": gate_views,
+            "beats": beat_views,
+            "next_beat": cur,
+            "beat_count": h,
+            "status": "completed" if cur >= h else "running",
+            "active_plan_id": d["active_plan_id"],
+            "execution_count": exec_count,
+            "created_at": d["created_at"],
+        }
+
+    def get_drill(self, drill_id: str) -> dict:
+        with self._lock:
+            return self._drill_view(self._load_drill_row(drill_id))
+
+    def list_drills(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT drill_id FROM drills ORDER BY rowid").fetchall()
+            return [self._drill_view(self._load_drill_row(r["drill_id"])) for r in rows]
+
+    # ------------------------------------------------------------ 修订（仅未执行拍）
+    def revise_drill_beats(self, drill_id: str, updates: Sequence[dict]) -> dict:
+        """修订尚未执行拍的水位/检修；立即停用当前活动方案的剩余指令。
+
+        已执行记录与已落定的门态/位置/名额不受影响；重新规划从当前状态继续。
+        """
+        if not isinstance(updates, Sequence) or isinstance(updates, (str, bytes)):
+            raise ValidationError("updates 必须是 [{beat, water_level?, maintenance?}] 列表")
+        with self._lock:
+            d = self._load_drill_row(drill_id)
+            beat_rows = {
+                r["beat"]: r
+                for r in self._conn.execute(
+                    "SELECT * FROM drill_beats WHERE drill_id = ?", (drill_id,))
+            }
+            cur = d["next_beat"]
+            gate_keys = set(json.loads(d["gates_json"]))
+            changes: list[dict] = []
+            for u in updates:
+                if not isinstance(u, dict) or "beat" not in u:
+                    raise ValidationError(f"修订项格式错误: {u!r}")
+                b = u["beat"]
+                if not isinstance(b, int) or isinstance(b, bool):
+                    raise ValidationError("修订拍号 beat 必须是整数")
+                if b not in beat_rows:
+                    raise ValidationError(f"拍号 {b} 不存在（本场共 {len(beat_rows)} 拍）")
+                if b < cur:
+                    raise StateError(
+                        f"第 {b} 拍已经执行（下一待执行拍为第 {cur} 拍），水位/检修不可修订；"
+                        "已执行记录保留")
+                row = beat_rows[b]
+                wl = row["water_level"]
+                if "water_level" in u and u["water_level"] is not None:
+                    wl = self._normalize_water(u["water_level"], b)
+                maintenance = json.loads(row["maintenance_json"])
+                if "maintenance" in u and u["maintenance"] is not None:
+                    raw_maint = u["maintenance"]
+                    if not isinstance(raw_maint, Sequence) or isinstance(raw_maint, (str, bytes)):
+                        raise ValidationError(f"第 {b} 拍 maintenance 必须是边列表")
+                    maintenance = []
+                    for m in raw_maint:
+                        mk, _ep = coerce_edge_key(m, d["width"], d["height"])
+                        if mk not in gate_keys:
+                            raise ValidationError(
+                                f"第 {b} 拍检修门 {mk} 不是本场登记的可操作堤门")
+                        if mk not in maintenance:
+                            maintenance.append(mk)
+                self._conn.execute(
+                    "UPDATE drill_beats SET water_level = ?, maintenance_json = ? "
+                    "WHERE drill_id = ? AND beat = ?",
+                    (wl, json.dumps(maintenance, ensure_ascii=False), drill_id, b),
+                )
+                changes.append({"beat": b, "water_level": wl, "maintenance": maintenance})
+
+            if changes:
+                # 修订立即停用原方案剩余指令（已执行的拍仍可幂等重放）。
+                if d["active_plan_id"]:
+                    self._conn.execute(
+                        "UPDATE drill_plans SET status = 'superseded' "
+                        "WHERE plan_id = ? AND status = 'active'",
+                        (d["active_plan_id"],))
+                self._conn.execute(
+                    "UPDATE drills SET active_plan_id = NULL WHERE drill_id = ?", (drill_id,))
+                self._conn.execute(
+                    "INSERT INTO drill_revisions(drill_id, changes_json, created_at) "
+                    "VALUES (?, ?, ?)",
+                    (drill_id, json.dumps(changes, ensure_ascii=False), _utc_now()),
+                )
+                self._conn.commit()
+            return self.get_drill(drill_id)
+
+    def list_drill_revisions(self, drill_id: str) -> list[dict]:
+        with self._lock:
+            self._load_drill_row(drill_id)
+            rows = self._conn.execute(
+                "SELECT changes_json, created_at FROM drill_revisions "
+                "WHERE drill_id = ? ORDER BY id", (drill_id,)).fetchall()
+            return [{"changes": json.loads(r["changes_json"]), "created_at": r["created_at"]}
+                    for r in rows]
+
+    # ------------------------------------------------------------ 规划
+    def _build_problem(self, d: sqlite3.Row) -> DrillProblem:
+        vrow = self._conn.execute(
+            "SELECT * FROM versions WHERE version = ?", (d["version"],)).fetchone()
+        if vrow is None:  # 冻结版理论上不会被删（无删除接口），防御性处理
+            raise NotFoundError(f"冻结版 {d['version']} 不存在")
+        roads = json.loads(d["roads_json"])
+        road_endpoints = {e: coerce_edge_key(e, d["width"], d["height"])[1] for e in roads}
+        gate_keys = tuple(json.loads(d["gates_json"]))
+        gate_closed = {
+            r["edge"]: bool(r["closed"])
+            for r in self._conn.execute(
+                "SELECT edge, closed FROM drill_gate_state WHERE drill_id = ?",
+                (d["drill_id"],))
+        }
+        team_configs = json.loads(d["teams_config_json"])
+        team_rows = {
+            r["team_id"]: r
+            for r in self._conn.execute(
+                "SELECT * FROM drill_team_state WHERE drill_id = ?", (d["drill_id"],))
+        }
+        active_teams: list[DrillTeam] = []
+        history: list[dict] = []
+        occupied = 0
+        for cfg in team_configs:
+            r = team_rows[cfg["team_id"]]
+            if r["status"] == "sheltered":
+                occupied += r["size"]
+                history.append({"team_id": cfg["team_id"], "beat": r["entered_beat"],
+                                "size": r["size"]})
+            else:
+                active_teams.append(DrillTeam(
+                    team_id=cfg["team_id"], cell=_parse_cell(r["cell"]), size=r["size"]))
+        beat_rows = self._conn.execute(
+            "SELECT beat, water_level, maintenance_json FROM drill_beats "
+            "WHERE drill_id = ? ORDER BY beat", (d["drill_id"],)).fetchall()
+        beats = tuple(DrillBeat(
+            water_level=r["water_level"],
+            maintenance=frozenset(json.loads(r["maintenance_json"])),
+        ) for r in beat_rows)
+        return DrillProblem(
+            width=d["width"], height=d["height"],
+            elevations=self._elevations_map(vrow),
+            frozen_closed=frozenset(json.loads(vrow["gates_json"])),
+            roads=tuple(roads), road_endpoints=road_endpoints,
+            teams=tuple(active_teams),
+            shelter=_parse_cell(d["shelter_cell"]),
+            capacity=d["shelter_capacity"], occupied=occupied,
+            gates=gate_keys, gate_closed=gate_closed,
+            beats=beats, start_beat=d["next_beat"],
+        ), history
+
+    def create_drill_plan(self, drill_id: str) -> dict:
+        """从已执行得到的门态/位置/名额与当前拍条件重新求解最优逐拍方案。
+
+        求解在服务锁内完成（规模上限很小，最坏情况也在秒级）；新方案成为唯一
+        active 方案，旧 active 方案（若有）立即 superseded。无解时落一条
+        status='infeasible' 的方案记录并明确返回 feasible=False，且旧指令不可执行。
+        """
+        with self._lock:
+            d = self._load_drill_row(drill_id)
+            if d["next_beat"] >= self._conn.execute(
+                    "SELECT COUNT(*) AS n FROM drill_beats WHERE drill_id = ?",
+                    (drill_id,)).fetchone()["n"]:
+                raise StateError("演练的全部拍都已执行完毕，没有可重新规划的拍")
+            problem, history = self._build_problem(d)
+            result = solve_drill(problem, history)
+
+            plan_id = self._next_id("plan_counter", "PLN")
+            seq = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM drill_plans WHERE drill_id = ?",
+                (drill_id,)).fetchone()["n"] + 1
+            instructions_json = json.dumps(
+                [asdict(bp) for bp in result.instructions], ensure_ascii=False)
+            now = _utc_now()
+            if result.feasible:
+                self._conn.execute(
+                    "UPDATE drill_plans SET status = 'superseded' "
+                    "WHERE drill_id = ? AND status = 'active'", (drill_id,))
+                self._conn.execute(
+                    "INSERT INTO drill_plans(plan_id, drill_id, seq, start_beat, end_beat, "
+                    "status, feasible, last_entry_beat, new_last_entry_beat, switch_count, "
+                    "reason, instructions_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, NULL, ?, ?)",
+                    (plan_id, drill_id, seq, problem.start_beat, len(problem.beats) - 1,
+                     result.last_entry_beat, result.new_last_entry_beat,
+                     result.switch_count, instructions_json, now),
+                )
+                self._conn.execute(
+                    "UPDATE drills SET active_plan_id = ? WHERE drill_id = ?",
+                    (plan_id, drill_id))
+            else:
+                self._conn.execute(
+                    "UPDATE drill_plans SET status = 'superseded' "
+                    "WHERE drill_id = ? AND status = 'active'", (drill_id,))
+                self._conn.execute(
+                    "UPDATE drills SET active_plan_id = NULL WHERE drill_id = ?", (drill_id,))
+                self._conn.execute(
+                    "INSERT INTO drill_plans(plan_id, drill_id, seq, start_beat, end_beat, "
+                    "status, feasible, last_entry_beat, new_last_entry_beat, switch_count, "
+                    "reason, instructions_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'infeasible', 0, NULL, NULL, 0, ?, '[]', ?)",
+                    (plan_id, drill_id, seq, problem.start_beat, len(problem.beats) - 1,
+                     result.reason, now),
+                )
+            self._conn.commit()
+            return self.get_plan(plan_id)
+
+    def _plan_view(self, p: sqlite3.Row) -> dict:
+        return {
+            "plan_id": p["plan_id"],
+            "drill_id": p["drill_id"],
+            "seq": p["seq"],
+            "start_beat": p["start_beat"],
+            "end_beat": p["end_beat"],
+            "status": p["status"],
+            "feasible": bool(p["feasible"]),
+            "last_entry_beat": p["last_entry_beat"],
+            "new_last_entry_beat": p["new_last_entry_beat"],
+            "switch_count": p["switch_count"],
+            "reason": p["reason"],
+            "created_at": p["created_at"],
+            "instructions": json.loads(p["instructions_json"]),
+        }
+
+    def get_plan(self, plan_id: str) -> dict:
+        with self._lock:
+            p = self._conn.execute(
+                "SELECT * FROM drill_plans WHERE plan_id = ?", (plan_id,)).fetchone()
+            if p is None:
+                raise NotFoundError(f"方案 {plan_id} 不存在")
+            return self._plan_view(p)
+
+    def list_drill_plans(self, drill_id: str) -> list[dict]:
+        with self._lock:
+            self._load_drill_row(drill_id)
+            rows = self._conn.execute(
+                "SELECT plan_id FROM drill_plans WHERE drill_id = ? ORDER BY rowid",
+                (drill_id,)).fetchall()
+            return [self.get_plan(r["plan_id"]) for r in rows]
+
+    # ------------------------------------------------------------ 逐拍执行
+    def _apply_drill_beat(self, d: sqlite3.Row, plan_row: sqlite3.Row,
+                          instr: dict, beat: int) -> dict:
+        """按方案指令在当前持久化状态上推导并校验本拍结果（不落库）。
+
+        任何规则不符都抛业务错误，调用方不会写入任何状态；正常返回完整结果。
+        """
+        did = d["drill_id"]
+        vrow = self._conn.execute(
+            "SELECT * FROM versions WHERE version = ?", (d["version"],)).fetchone()
+        width, height = d["width"], d["height"]
+        elevations = self._elevations_map(vrow)
+        frozen_closed = set(json.loads(vrow["gates_json"]))
+        road_keys = set(json.loads(d["roads_json"]))
+        gate_keys = list(json.loads(d["gates_json"]))
+        gate_state = {
+            r["edge"]: bool(r["closed"])
+            for r in self._conn.execute(
+                "SELECT edge, closed FROM drill_gate_state WHERE drill_id = ?", (did,))
+        }
+        team_rows = {
+            r["team_id"]: r
+            for r in self._conn.execute(
+                "SELECT * FROM drill_team_state WHERE drill_id = ?", (did,))
+        }
+        beat_row = self._conn.execute(
+            "SELECT * FROM drill_beats WHERE drill_id = ? AND beat = ?", (did, beat)
+        ).fetchone()
+        water_level = beat_row["water_level"]
+        maintenance = set(json.loads(beat_row["maintenance_json"]))
+        shelter = _parse_cell(d["shelter_cell"])
+        capacity = d["shelter_capacity"]
+        beat_count = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM drill_beats WHERE drill_id = ?", (did,)
+        ).fetchone()["n"]
+
+        # ---- 门：至多一道、可操作、当拍未检修；指令必须是拍前态的一次翻转。
+        gs = dict(gate_state)
+        gate_applied: Optional[dict] = None
+        sw = instr.get("gate_switch")
+        if sw is not None:
+            e = sw.get("edge")
+            if e not in gate_keys:
+                raise ValidationError(f"方案第 {beat} 拍切换的门 {e} 不在本场可操作门内")
+            if e in maintenance:
+                raise StateError(f"第 {beat} 拍门 {e} 正在检修，不能操作")
+            before = gs.get(e, False)
+            if sw.get("from_closed") != before:
+                raise StateError(
+                    f"方案第 {beat} 拍门 {e} 的拍前态 {sw.get('from_closed')} "
+                    f"与实际门态 {before} 不一致（方案可能基于旧状态）")
+            if sw.get("to_closed") == before:
+                raise StateError(f"方案第 {beat} 拍对门 {e} 的“切换”没有改变开闭状态")
+            gs[e] = not before
+            gate_applied = {"edge": e, "before_closed": before, "after_closed": gs[e]}
+
+        # ---- 以变更后的门态 + 本拍水位重算整张图淹水（权威结果，不信方案预览）。
+        blocked = (frozen_closed - set(gate_keys)) | {e for e in gate_keys if gs.get(e)}
+        flooded = compute_flooded(width, height, elevations, water_level, blocked)
+        all_cells = {(x, y) for x in range(width) for y in range(height)}
+        dry = all_cells - flooded
+
+        pos = {tid: _parse_cell(r["cell"]) for tid, r in team_rows.items()}
+        tstatus = {tid: r["status"] for tid, r in team_rows.items()}
+        entered_beat = {tid: r["entered_beat"] for tid, r in team_rows.items()}
+        sizes = {tid: r["size"] for tid, r in team_rows.items()}
+        occupancy = sum(r["size"] for r in team_rows.values() if r["status"] == "sheltered")
+
+        used_roads: set[str] = set()
+        accounted: set[str] = set()
+        moves_out: list[dict] = []
+        waits_out: list[dict] = []
+        entries_out: list[dict] = []
+
+        for m in instr.get("moves", []):
+            tid = m.get("team_id")
+            if tid not in team_rows:
+                raise ValidationError(f"方案第 {beat} 拍引用了不存在的队伍 {tid!r}")
+            if tstatus[tid] != "active":
+                raise StateError(f"队伍 {tid} 已入所，第 {beat} 拍不能再移动")
+            frm = tuple(m["from"])  # type: ignore[arg-type]
+            to = tuple(m["to"])    # type: ignore[arg-type]
+            e = m.get("road")
+            if pos[tid] != frm:
+                raise StateError(
+                    f"队伍 {tid} 第 {beat} 拍出发格 {list(frm)} 与当前位置 {list(pos[tid])} 不一致")
+            if e not in road_keys or e != edge_key(frm, to):
+                raise ValidationError(f"队伍 {tid} 第 {beat} 拍的道路 {e!r} 未登记或与位移不符")
+            if frm not in dry or to not in dry:
+                raise StateError(
+                    f"第 {beat} 拍水位 {water_level} 下，队伍 {tid} 的移动 "
+                    f"{list(frm)}->{list(to)} 涉及淹水格（出发/到达均须干燥）")
+            if e in used_roads:
+                raise StateError(f"道路 {e} 在第 {beat} 拍被多队同时通过（双向合计每拍至多一队）")
+            used_roads.add(e)
+            pos[tid] = to
+            accounted.add(tid)
+            moves_out.append({"team_id": tid, "from": list(frm), "to": list(to), "road": e})
+
+        for w in instr.get("waits", []):
+            tid = w.get("team_id")
+            if tid not in team_rows:
+                raise ValidationError(f"方案第 {beat} 拍引用了不存在的队伍 {tid!r}")
+            if tstatus[tid] != "active":
+                raise StateError(f"队伍 {tid} 已入所，第 {beat} 拍不能再等待")
+            c = tuple(w["cell"])  # type: ignore[arg-type]
+            if pos[tid] != c:
+                raise StateError(f"队伍 {tid} 第 {beat} 拍等待格 {list(c)} 与当前位置不一致")
+            if c not in dry:
+                raise StateError(f"第 {beat} 拍队伍 {tid} 在 {list(c)} 等待，但该格已淹水")
+            accounted.add(tid)
+            waits_out.append({"team_id": tid, "cell": list(c)})
+
+        active_ids = {tid for tid, r in team_rows.items() if r["status"] == "active"}
+        if accounted != active_ids:
+            raise StateError(
+                f"方案第 {beat} 拍指令没有覆盖全部未入所队伍："
+                f"缺失 {sorted(active_ids - accounted)}，多余 {sorted(accounted - active_ids)}")
+
+        for en in instr.get("entries", []):
+            tid = en.get("team_id")
+            if tid not in team_rows:
+                raise ValidationError(f"方案第 {beat} 拍入所引用了不存在的队伍 {tid!r}")
+            if tstatus[tid] != "active":
+                raise StateError(f"队伍 {tid} 第 {beat} 拍重复入所")
+            if pos[tid] != shelter:
+                raise StateError(
+                    f"队伍 {tid} 第 {beat} 拍动作后位于 {list(pos[tid])}，不在避难点 "
+                    f"{list(shelter)}，不能入所")
+            if shelter not in dry:
+                raise StateError(f"避难点 {list(shelter)} 第 {beat} 拍已淹水，不能入所")
+            if occupancy + sizes[tid] > capacity:
+                raise StateError(
+                    f"避难点容量不足：已占 {occupancy} 人 + 队伍 {tid} {sizes[tid]} 人 "
+                    f"超过容量 {capacity}")
+            occupancy += sizes[tid]
+            tstatus[tid] = "sheltered"
+            entered_beat[tid] = beat
+            entries_out.append({"team_id": tid, "cell": list(shelter),
+                                "size": sizes[tid], "beat": beat})
+
+        team_states_out = []
+        for cfg in json.loads(d["teams_config_json"]):
+            tid = cfg["team_id"]
+            team_states_out.append({
+                "team_id": tid,
+                "start": list(cfg["start"]),
+                "size": sizes[tid],
+                "cell": list(pos[tid]),
+                "status": tstatus[tid],
+                "entered_beat": entered_beat[tid],
+            })
+        return {
+            "drill_id": did,
+            "plan_id": plan_row["plan_id"],
+            "beat": beat,
+            "replayed": False,
+            "water_level": water_level,
+            "maintenance": sorted(maintenance),
+            "gate": gate_applied,
+            "gate_states": [{"edge": e, "closed": gs.get(e, False)} for e in gate_keys],
+            "flooded_cells": sorted(flooded),
+            "flooded_count": len(flooded),
+            "moves": moves_out,
+            "waits": waits_out,
+            "entries": entries_out,
+            "team_states": team_states_out,
+            "shelter": {"cell": list(shelter), "capacity": capacity,
+                        "occupancy": occupancy, "remaining": capacity - occupancy},
+            "next_beat": beat + 1,
+            "beat_count": beat_count,
+            "all_sheltered": all(s == "sheltered" for s in tstatus.values()),
+            "executed_at": _utc_now(),
+        }
+
+    def execute_drill_beat(self, drill_id: str, plan_id: str, beat: int) -> dict:
+        """按方案编号 + 拍号执行一拍；门态、移动、入所同事务一起生效。
+
+        * 同一方案同一拍已执行过：直接返回当时落库的原结果（幂等重放）；
+        * 新执行要求 beat 恰好是演练当前下一待执行拍，且方案处于 active；
+        * 所有并发调用由服务锁串行化，配合 SQLite 事务得到某个完整处理顺序，
+          重启后 ``next_beat`` 与执行记录仍在，可从同一拍继续。
+        """
+        if not isinstance(beat, int) or isinstance(beat, bool):
+            raise ValidationError("拍号 beat 必须是整数")
+        if not isinstance(plan_id, str) or not plan_id.strip():
+            raise ValidationError("plan_id 必须是非空方案编号")
+        with self._lock:
+            d = self._load_drill_row(drill_id)
+            plan_row = self._conn.execute(
+                "SELECT * FROM drill_plans WHERE plan_id = ?", (plan_id,)).fetchone()
+            if plan_row is None:
+                raise NotFoundError(f"方案 {plan_id} 不存在")
+            if plan_row["drill_id"] != drill_id:
+                raise NotFoundError(f"方案 {plan_id} 不属于演练 {drill_id}")
+
+            old = self._conn.execute(
+                "SELECT result_json FROM drill_executions WHERE plan_id = ? AND beat = ?",
+                (plan_id, beat)).fetchone()
+            if old is not None:
+                result = json.loads(old["result_json"])
+                result["replayed"] = True
+                return result
+
+            cur = d["next_beat"]
+            if beat != cur:
+                raise StateError(
+                    f"演练 {drill_id} 的下一待执行拍是第 {cur} 拍；请按拍号顺序执行 "
+                    f"第 {cur} 拍（已执行拍的重送请使用原方案+原拍号，将返回原结果）")
+            if plan_row["status"] != "active":
+                raise StateError(
+                    f"方案 {plan_id} 当前状态为 {plan_row['status']}，其剩余指令已被修订停用"
+                    "或被更新方案取代，不能继续执行；请重新规划后执行新方案")
+
+            instructions = json.loads(plan_row["instructions_json"])
+            instr = next((x for x in instructions if x.get("beat") == beat), None)
+            if instr is None:
+                raise StateError(f"方案 {plan_id} 不包含第 {beat} 拍的指令")
+
+            result = self._apply_drill_beat(d, plan_row, instr, beat)
+
+            self._conn.execute(
+                "INSERT INTO drill_executions(drill_id, plan_id, beat, result_json, executed_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (drill_id, plan_id, beat,
+                 json.dumps(result, ensure_ascii=False, default=str), result["executed_at"]),
+            )
+            for g in result["gate_states"]:
+                self._conn.execute(
+                    "UPDATE drill_gate_state SET closed = ? WHERE drill_id = ? AND edge = ?",
+                    (1 if g["closed"] else 0, drill_id, g["edge"]))
+            for ts in result["team_states"]:
+                self._conn.execute(
+                    "UPDATE drill_team_state SET cell = ?, status = ?, entered_beat = ? "
+                    "WHERE drill_id = ? AND team_id = ?",
+                    (_cell_str((ts["cell"][0], ts["cell"][1])), ts["status"],
+                     ts["entered_beat"], drill_id, ts["team_id"]))
+            self._conn.execute(
+                "UPDATE drills SET next_beat = ? WHERE drill_id = ?", (beat + 1, drill_id))
+            self._conn.commit()
+            return result
+
+    def list_drill_executions(self, drill_id: str) -> list[dict]:
+        """已执行记录（按拍号顺序），每条是当拍生效的完整结果。"""
+        with self._lock:
+            self._load_drill_row(drill_id)
+            rows = self._conn.execute(
+                "SELECT result_json FROM drill_executions WHERE drill_id = ? "
+                "ORDER BY beat, id", (drill_id,)).fetchall()
+            return [json.loads(r["result_json"]) for r in rows]
