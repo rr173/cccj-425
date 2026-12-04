@@ -19,11 +19,28 @@ import sqlite3
 import threading
 from dataclasses import asdict
 from datetime import datetime, timezone
+from fractions import Fraction
 from typing import Any, Iterable, Optional, Sequence
 
-from .errors import NotFoundError, PlatformError, StateError, ValidationError
+from .errors import FloodSandboxError, NotFoundError, PlatformError, StateError, ValidationError
 from .geometry import compute_flooded, edge_key, normalize_cell, normalize_edge
 from .platform import FAILED, INFLIGHT, SUCCESS, PayoutPlatform
+from .storage import (
+    CupSpec,
+    StorageSpec,
+    apply_step,
+    build_initial_state,
+    canonical_from_json,
+    canonical_request,
+    initial_sources,
+    nonneg_int,
+    pos_int,
+    spec_from_json,
+    spec_to_json,
+    state_from_json,
+    state_to_json,
+    state_view,
+)
 from .drill import (
     MAX_BEATS as DRILL_MAX_BEATS,
     MAX_GRID_SIZE as DRILL_MAX_GRID,
@@ -250,6 +267,28 @@ class FloodService:
                 drill_id TEXT NOT NULL,
                 changes_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+            -- ============================================================ 蓄排实验
+            CREATE TABLE IF NOT EXISTS storage_experiments (
+                experiment_id TEXT PRIMARY KEY,
+                name TEXT,
+                version INTEGER NOT NULL,
+                spec_json TEXT NOT NULL,
+                initial_state_json TEXT NOT NULL,
+                current_state_json TEXT NOT NULL,
+                next_step INTEGER NOT NULL DEFAULT 1,
+                parent_experiment_id TEXT,
+                parent_step INTEGER,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS storage_steps (
+                experiment_id TEXT NOT NULL,
+                step INTEGER NOT NULL,
+                request_json TEXT,
+                result_json TEXT NOT NULL,
+                state_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (experiment_id, step)
             );
             """
         )
@@ -1819,3 +1858,360 @@ class FloodService:
                 "SELECT result_json FROM drill_executions WHERE drill_id = ? "
                 "ORDER BY beat, id", (drill_id,)).fetchall()
             return [json.loads(r["result_json"]) for r in rows]
+
+    # ================================================================ 蓄排实验
+    # 领域计算在 flood_sandbox.storage（纯函数）；这里负责校验输入、装配冻结图、
+    # 持久化逐步状态、幂等重放、从历史状态开新实验与并发串行化。
+    def _load_storage_row(self, experiment_id: str) -> sqlite3.Row:
+        row = self._conn.execute(
+            "SELECT * FROM storage_experiments WHERE experiment_id = ?",
+            (experiment_id,)).fetchone()
+        if row is None:
+            raise NotFoundError(f"蓄排实验 {experiment_id} 不存在")
+        return row
+
+    def _storage_spec(self, row: sqlite3.Row) -> StorageSpec:
+        return spec_from_json(json.loads(row["spec_json"]))
+
+    def _storage_state_json(self, row: sqlite3.Row) -> dict:
+        return json.loads(row["current_state_json"])
+
+    def _storage_initial_sources(self, spec: StorageSpec, raw: Any) -> dict:
+        """解析开立时各格/量杯的初始来源水量（非负整数）。"""
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, dict):
+            raise ValidationError(
+                "initial_sources 必须是 {\"cell\": {...}, \"cup\": {...}} 对象")
+        unknown = set(raw) - {"cells", "cup", "cups"}
+        if unknown:
+            raise ValidationError(f"initial_sources 含未知键 {sorted(unknown)}")
+        cell_map: dict[tuple[int, int], dict] = {}
+        cells_raw = raw.get("cells") or {}
+        if not isinstance(cells_raw, dict):
+            raise ValidationError("initial_sources.cells 必须是 {格: {来源: 水量}} 映射")
+        for key, val in cells_raw.items():
+            cell = _coerce_cell(key)
+            if cell not in spec.bases:
+                raise ValidationError(f"格 {list(cell)} 不在本实验的选中格内")
+            cell_map[cell] = initial_sources(val, f"格 {list(cell)} 的初始来源")
+        cups_raw = raw.get("cups") if "cups" in raw else raw.get("cup") or {}
+        if not isinstance(cups_raw, dict):
+            raise ValidationError("initial_sources.cups 必须是 {量杯: {来源: 水量}} 映射")
+        cup_map: dict[str, dict] = {}
+        for cid, val in cups_raw.items():
+            if cid not in spec.cups:
+                raise ValidationError(f"量杯 {cid!r} 未在本实验登记")
+            cup_map[cid] = initial_sources(val, f"量杯 {cid} 的初始来源")
+        return cell_map, cup_map
+
+    def create_storage_experiment(
+        self,
+        version: int,
+        cells: Sequence[Any],
+        valves: Sequence[Any],
+        max_surface: int,
+        cups: Optional[Sequence[Any]] = None,
+        initial_sources_raw: Optional[dict] = None,
+        name: Optional[str] = None,
+    ) -> dict:
+        """开立蓄排实验：选冻结图、选蓄水格与联通阀、量杯、统一最高水面。
+
+        阀的初始开闭取自冻结图快照；实验区与海和未选格隔绝（只有选中的阀是
+        通水口）。按初始阀态平衡后，任一体水面超过 ``max_surface`` 即拒绝开立。
+        """
+        if not isinstance(version, int) or isinstance(version, bool):
+            raise ValidationError("version 必须是已冻结地图版本的整数编号")
+        with self._lock:
+            vrow = self._conn.execute(
+                "SELECT * FROM versions WHERE version = ?", (version,)).fetchone()
+            if vrow is None:
+                raise NotFoundError(f"冻结版 {version} 不存在，请先 freeze_version")
+            elevations = self._elevations_map(vrow)
+            frozen_closed = set(json.loads(vrow["gates_json"]))
+            width, height = vrow["width"], vrow["height"]
+
+            # ---- 选中格
+            if not isinstance(cells, Sequence) or isinstance(cells, (str, bytes)) or not cells:
+                raise ValidationError("cells 至少要选一个参与蓄水的格")
+            selected: list[tuple[int, int]] = []
+            seen: set[tuple[int, int]] = set()
+            for raw in cells:
+                cell = _coerce_cell(raw)
+                self._in_bounds(cell, width, height)
+                if cell in seen:
+                    raise ValidationError(f"选中格 {list(cell)} 重复")
+                seen.add(cell)
+                selected.append(cell)
+            bases = {c: elevations.get(c, 0) for c in selected}
+
+            # ---- 统一最高水面：整数且严格高于所有选中格底高
+            max_surface = pos_int(max_surface, "最高水面 max_surface ")
+            for c in selected:
+                if bases[c] >= max_surface:
+                    raise ValidationError(
+                        f"最高水面 {max_surface} 必须严格高于所有选中格底高，"
+                        f"格 {list(c)} 底高 {bases[c]}")
+
+            # ---- 联通阀：必须四邻、两端都是选中格
+            if not isinstance(valves, Sequence) or isinstance(valves, (str, bytes)):
+                raise ValidationError("valves 必须是边的列表")
+            valve_keys: list[str] = []
+            valve_ends: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {}
+            for raw in valves:
+                item = raw["edge"] if isinstance(raw, dict) and "edge" in raw else raw
+                key, ep = coerce_edge_key(item, width, height)
+                if ep[0] not in seen or ep[1] not in seen:
+                    raise ValidationError(
+                        f"联通阀 {key} 的两端必须都是本实验选中的格")
+                if key not in valve_ends:
+                    valve_ends[key] = ep
+                    valve_keys.append(key)
+            initial_closed = {g: (g in frozen_closed) for g in valve_keys}
+
+            # ---- 量杯
+            cups_spec: dict[str, CupSpec] = {}
+            if cups is not None:
+                if isinstance(cups, (str, bytes)) or not isinstance(cups, Sequence):
+                    raise ValidationError("cups 必须是 [{cup, capacity}] 列表")
+                for i, raw in enumerate(cups):
+                    if not isinstance(raw, dict):
+                        raise ValidationError(f"第 {i + 1} 个量杯必须是 {{cup, capacity}} 对象")
+                    cid = raw.get("cup", raw.get("cup_id"))
+                    if not isinstance(cid, str) or not cid.strip():
+                        raise ValidationError(f"第 {i + 1} 个量杯的编号必须是非空字符串")
+                    cid = cid.strip()
+                    if cid in cups_spec:
+                        raise ValidationError(f"量杯编号重复: {cid}")
+                    capacity = nonneg_int(raw.get("capacity"), f"量杯 {cid} 的容量 ")
+                    cups_spec[cid] = CupSpec(cup_id=cid, capacity=capacity)
+
+            spec = StorageSpec(
+                version=version, cells=tuple(selected), bases=bases,
+                valves=tuple(valve_keys), valve_ends=valve_ends,
+                initial_closed=initial_closed, max_surface=max_surface,
+                cups=cups_spec,
+            )
+            cell_seed, cup_seed = self._storage_initial_sources(
+                spec, initial_sources_raw)
+
+            state = build_initial_state(spec, cell_seed)
+            # 量杯初始水量（题设允许空杯；只校验容量）
+            for cid, cup in spec.cups.items():
+                seeded = cup_seed.get(cid, {})
+                total = sum(seeded.values(), Fraction(0))
+                if total > cup.capacity:
+                    raise ValidationError(
+                        f"量杯 {cid} 初始水量 {total} 超过容量 {cup.capacity}")
+                state["cups"][cid]["contents"] = dict(seeded)
+
+            exp_id = self._next_id("storage_counter", "STR")
+            now = _utc_now()
+            state_json = state_to_json(state)
+            self._conn.execute(
+                "INSERT INTO storage_experiments(experiment_id, name, version, "
+                "spec_json, initial_state_json, current_state_json, next_step, "
+                "parent_experiment_id, parent_step, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 1, NULL, NULL, ?)",
+                (exp_id, name, version, json.dumps(spec_to_json(spec), ensure_ascii=False),
+                 json.dumps(state_json, ensure_ascii=False),
+                 json.dumps(state_json, ensure_ascii=False), now),
+            )
+            self._conn.commit()
+            return self.get_storage_experiment(exp_id)
+
+    def _storage_view(self, row: sqlite3.Row, state_json: Optional[dict] = None) -> dict:
+        spec = self._storage_spec(row)
+        state = state_from_json(state_json or self._storage_state_json(row))
+        view = state_view(spec, state)
+        view.update({
+            "experiment_id": row["experiment_id"],
+            "name": row["name"],
+            "current_step": row["next_step"] - 1,
+            "next_step": row["next_step"],
+            "parent_experiment_id": row["parent_experiment_id"],
+            "parent_step": row["parent_step"],
+            "created_at": row["created_at"],
+            "cups_registered": {cid: cup["capacity"] for cid, cup in view["cups"].items()},
+        })
+        return view
+
+    def get_storage_experiment(self, experiment_id: str) -> dict:
+        with self._lock:
+            row = self._load_storage_row(experiment_id)
+            return self._storage_view(row)
+
+    def list_storage_experiments(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT experiment_id FROM storage_experiments ORDER BY rowid").fetchall()
+            return [self._storage_view(self._load_storage_row(r["experiment_id"]))
+                    for r in rows]
+
+    def get_storage_step(self, experiment_id: str, step: int,
+                         replay: bool = False) -> dict:
+        """查询任一已完成步（或第 0 步 = 初始状态）的阀态/逐格水量/各杯水量/来源。"""
+        try:
+            step = int(step)
+        except (TypeError, ValueError):
+            raise ValidationError("步号 step 必须是整数")
+        if isinstance(step, bool):
+            raise ValidationError("步号 step 必须是整数")
+        with self._lock:
+            row = self._load_storage_row(experiment_id)
+            if step == 0:
+                view = self._storage_view(row, json.loads(row["initial_state_json"]))
+                view["step"] = 0
+                view["next_step"] = 1
+                view["current_step"] = 0
+                view["replayed"] = replay
+                view["valve_changes"] = []
+                view["pumps"] = []
+                return view
+            srow = self._conn.execute(
+                "SELECT * FROM storage_steps WHERE experiment_id = ? AND step = ?",
+                (experiment_id, step)).fetchone()
+            if srow is None:
+                raise NotFoundError(
+                    f"实验 {experiment_id} 没有第 {step} 步（当前已完成到第 "
+                    f"{row['next_step'] - 1} 步）")
+            result = json.loads(srow["result_json"])
+            view = self._storage_view(row, json.loads(srow["state_json"]))
+            view["step"] = step
+            view["replayed"] = replay
+            view["valve_changes"] = result.get("valve_changes", [])
+            view["pumps"] = result.get("pumps", [])
+            view["created_at"] = srow["created_at"]
+            return view
+
+    def list_storage_steps(self, experiment_id: str) -> list[dict]:
+        """该实验的逐步摘要（步号、阀变动、泵送、落库时间）。"""
+        with self._lock:
+            row = self._load_storage_row(experiment_id)
+            steps = [{
+                "step": 0, "valve_changes": [], "pumps": [],
+                "created_at": row["created_at"],
+            }]
+            for r in self._conn.execute(
+                "SELECT step, result_json, created_at FROM storage_steps "
+                "WHERE experiment_id = ? ORDER BY step", (experiment_id,)):
+                result = json.loads(r["result_json"])
+                steps.append({
+                    "step": r["step"],
+                    "valve_changes": result.get("valve_changes", []),
+                    "pumps": result.get("pumps", []),
+                    "created_at": r["created_at"],
+                })
+            return steps
+
+    def execute_storage_step(
+        self,
+        experiment_id: str,
+        step: int,
+        valve_changes: Any = None,
+        pumps: Any = None,
+    ) -> dict:
+        """推进一步：若干阀开闭 + 若干泵送请求同时生效。
+
+        同一实验同一步号同一内容重送返回原结果（``replayed: true``）；
+        同号不同内容或跳步则拒绝。任何泵送条件不成立整步不生效，阀也保持原状。
+        """
+        if not isinstance(step, int) or isinstance(step, bool) or step < 1:
+            raise ValidationError("步号 step 必须是正整数")
+        with self._lock:
+            row = self._load_storage_row(experiment_id)
+            if step < row["next_step"]:
+                # 幂等重放：同号同内容 -> 原结果；同号不同内容 -> 409。
+                srow = self._conn.execute(
+                    "SELECT * FROM storage_steps WHERE experiment_id = ? AND step = ?",
+                    (experiment_id, step)).fetchone()
+                if srow is None:
+                    raise NotFoundError(f"实验 {experiment_id} 没有第 {step} 步")
+                stored_req = json.loads(srow["request_json"] or "{}")
+                try:
+                    given = canonical_request(valve_changes, pumps)
+                except FloodSandboxError:
+                    given = None
+                stored = canonical_from_json(stored_req)
+                if given != stored:
+                    raise StateError(
+                        f"第 {step} 步已执行且内容不同；同一步号只能重送相同内容")
+                result = json.loads(srow["result_json"])
+                result["replayed"] = True
+                return result
+            if step > row["next_step"]:
+                raise StateError(
+                    f"实验 {experiment_id} 的下一个可执行步是第 {row['next_step']} 步，"
+                    f"不能跳到第 {step} 步")
+            spec = self._storage_spec(row)
+            state = state_from_json(self._storage_state_json(row))
+            new_state, summary = apply_step(spec, state, valve_changes, pumps)
+
+            result = {
+                "experiment_id": experiment_id,
+                "step": step,
+                "replayed": False,
+                **state_view(spec, new_state),
+                "valve_changes": summary["valve_changes"],
+                "pumps": summary["pumps"],
+                "created_at": _utc_now(),
+            }
+            request = canonical_request(valve_changes, pumps)
+            new_json = state_to_json(new_state)
+            self._conn.execute(
+                "INSERT INTO storage_steps(experiment_id, step, request_json, result_json, "
+                "state_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (experiment_id, step, json.dumps(request, ensure_ascii=False, sort_keys=True),
+                 json.dumps(result, ensure_ascii=False),
+                 json.dumps(new_json, ensure_ascii=False), result["created_at"]),
+            )
+            self._conn.execute(
+                "UPDATE storage_experiments SET current_state_json = ?, next_step = ? "
+                "WHERE experiment_id = ?",
+                (json.dumps(new_json, ensure_ascii=False), step + 1, experiment_id),
+            )
+            self._conn.commit()
+            return result
+
+    def branch_storage_experiment(
+        self,
+        experiment_id: str,
+        from_step: int = 0,
+        name: Optional[str] = None,
+    ) -> dict:
+        """从任一已完成步（或第 0 步初始状态）开一条新实验，继承当时的阀、格、杯状态。
+
+        新实验与原实验各自独立继续；原实验的历史结果仍可查询。
+        """
+        if not isinstance(from_step, int) or isinstance(from_step, bool) or from_step < 0:
+            raise ValidationError("from_step 必须是非负整数")
+        with self._lock:
+            row = self._load_storage_row(experiment_id)
+            if from_step > row["next_step"] - 1:
+                raise NotFoundError(
+                    f"实验 {experiment_id} 当前只完成到第 {row['next_step'] - 1} 步，"
+                    f"不能从第 {from_step} 步分支")
+            if from_step == 0:
+                base_state_json = json.loads(row["initial_state_json"])
+            else:
+                srow = self._conn.execute(
+                    "SELECT state_json FROM storage_steps WHERE experiment_id = ? "
+                    "AND step = ?", (experiment_id, from_step)).fetchone()
+                if srow is None:
+                    raise NotFoundError(
+                        f"实验 {experiment_id} 没有第 {from_step} 步")
+                base_state_json = json.loads(srow["state_json"])
+
+            new_id = self._next_id("storage_counter", "STR")
+            now = _utc_now()
+            self._conn.execute(
+                "INSERT INTO storage_experiments(experiment_id, name, version, spec_json, "
+                "initial_state_json, current_state_json, next_step, parent_experiment_id, "
+                "parent_step, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (new_id, name, row["version"], row["spec_json"],
+                 json.dumps(base_state_json, ensure_ascii=False),
+                 json.dumps(base_state_json, ensure_ascii=False), from_step + 1,
+                 experiment_id, from_step, now),
+            )
+            self._conn.commit()
+            return self.get_storage_experiment(new_id)

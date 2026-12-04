@@ -101,6 +101,13 @@ python3 examples/drill_walkthrough.py --port 8000
 | GET | `/plans/{pid}` | 方案详情（逐拍门态、移动、入所指令 + 淹水预览） |
 | POST | `/drills/{id}/execute` | 按 `{plan_id, beat}` 执行一拍；同方案同拍重送返回原结果 |
 | GET | `/drills/{id}/executions` | 已执行记录（按拍号，每条是当拍完整生效结果） |
+| POST | `/storage-experiments` | 开立蓄排实验（冻结版 + 选格/阀 + 量杯 + 最高水面 + 初始示踪水） |
+| GET | `/storage-experiments` | 蓄排实验列表 |
+| GET | `/storage-experiments/{sid}` | 实验当前状态（阀态、逐格水量、各杯水量及来源） |
+| GET | `/storage-experiments/{sid}/steps` | 历史步摘要（步号、阀变动、泵送） |
+| GET | `/storage-experiments/{sid}/steps/{n}` | 第 n 步状态（`0` 为初始状态） |
+| POST | `/storage-experiments/{sid}/steps` | 执行一步 `{step, valve_changes, pumps}` |
+| POST | `/storage-experiments/{sid}/branch` | 从已完成步（或初始）开新实验，试另一种做法 |
 
 ## 疏散演练调度（涨水疏散逐拍方案）
 
@@ -224,15 +231,141 @@ curl -s localhost:8000/drills/DRL-1/plans -X POST
   （`feasible:false`），旧方案剩余指令也保持停用、不可执行，老师必须改条件后
   重新规划。
 
+## 蓄排实验（关阀留水 / 抽水去向）
+
+在既有沙盘服务上增加一层“蓄排实验”：老师从一张**冻结图**里选出参与蓄水的格与
+相邻格之间的联通阀，登记量杯与统一整数最高水面，给出各格/各杯的非负整数示踪水；
+之后每一步可同时改若干阀的开闭并提交若干泵送请求。服务精确计算关阀后各格留住
+多少水、抽水后每种颜色的水去了哪里，并支持从同一历史状态开两条实验试两种抽法。
+纯领域逻辑在 `flood_sandbox/storage.py`，持久化/接口在 `FloodService` 与
+`api.py`；可运行示例见 `examples/storage_walkthrough.py`。
+
+### 领域规则（与题设一一对应）
+
+- **实验区与海和未选格隔绝**：选中的格之间**只有**登记为联通阀且处于开启状态的
+  边可以过水；其余相邻关系一律封死，因此连通的格共享一个水面。
+- **底高与上限**：每格底高取自冻结图；实验另设统一的整数最高水面 `max_surface`，
+  必须**严格高于**所有选中格的底高，否则 `400` 拒绝开立。
+- **水量与水面**：格面积为一单位。连通水体达到平衡时共享水面 `L`，每格水量为
+  `max(0, L - 底高)`，水面未到格底时该格为空。开立时按初始阀态达到平衡；
+  任一体水面超过上限即拒绝开立。
+- **混合**：连通水体内各来源（颜色）**均匀混合**；量杯**单独混匀**，与格体互不
+  混合，只经泵送转移。
+- **阀初始开闭取自冻结图**（在 `versions.gates_json` 关闭边集合中即关）。
+- 水量与容量同单位，量杯容量为整数；开立时的初始水量必须是非负**整数**，
+  允许空格、空杯。逐步计算后可能出现分数，用 `Fraction` **精确保存与返回**，
+  JSON 中以 `"n"` 或 `"n/d"` 最简字符串表示。
+
+### 一步之内的顺序
+
+1. 老师给出的若干阀开闭**一起生效**（同一边多次给出时最后一个胜出）；
+2. 按变更后的阀态重算连通水体：关阀切分时各格**留住变更前自己的水量与来源份额**；
+   开阀合并时水面**重新平衡、来源重新混匀**；
+3. 所有泵送请求统一按**阀变更后、泵送前**的水量及来源比例计算，
+   **本步新泵入的水不能供本步继续取出**；
+4. 泵送校验：
+   - 同一连通水体内的格不能彼此泵送；量杯不能向自身泵送；取水格/量杯与受水格/
+     量杯都必须在实验内登记；
+   - **吸口高度 = 取水格底高**。对任一吸口高度 `h`，把吸口高度 `h` 及以上的请求
+     量相加，不得超过抽水前水面从 `L` 降到 `h` 可释放的水量
+     `Σ_c [当前水量_c - max(0, min(L,h) - 底高_c)]`；
+   - 量杯取水合计不得超过泵送前杯中原有水量；
+5. 扣除/加入水量后**再次平衡**每个水体，核对各水体最高水面不超上限、各杯不超容量；
+6. 任一泵送或容量/水面条件不成立，**整步不生效**（阀也保持原状）；每个来源的水量
+   全程守恒。
+
+### 步号、历史与分支
+
+- 每步带**连续步号**（从 1 开始）；`GET .../steps/{n}` 可查初始（`n=0`）与任一已
+  完成步的阀态、逐格水量、各杯水量及来源。
+- 同一步号**同一内容**重送返回原结果（多 `"replayed": true`）；同号不同内容或
+  跳步返回 `409 StateError`。
+- `POST .../branch` 从任一已完成步或初始状态开一条**新实验**，继承当时的阀、格与
+  量杯状态；两条实验各自独立继续，**原实验的历史结果仍可查询**。要“从同一历史
+  状态试两种抽法”，就从该步各开一条分支、分别执行下一步即可（见下例）。
+- 所有写操作在服务锁 + 单事务内完成，并发请求必然对应某个完整处理顺序；状态与
+  逐步结果全部落同一个 SQLite，**服务重启后可继续查询与执行**。
+
+### 接口用法（curl 示例）
+
+```bash
+python3 -m flood_sandbox.api --db sandbox.db --platform-db platform.db --port 8000
+```
+
+```bash
+# 0) 冻结一张低地图：3x3 中间行三格底高 0；(1,1)|(2,1) 之间登记一道阀并冻结时关闭
+curl -s localhost:8000/admin/map/init -H 'Content-Type: application/json' -d '{
+  "width":3,"height":3,"elevations":{
+    "0,0":9,"1,0":9,"2,0":9,"0,1":0,"1,1":0,"2,1":0,"0,2":9,"1,2":9,"2,2":9}}'
+curl -s localhost:8000/admin/gates -d '{"edge":[[1,1],[2,1]]}'
+curl -s localhost:8000/admin/versions -d '{"note":"低地图"}'        # -> version=1
+
+# 1) 开立实验：三格、两道阀（初始开闭关随冻结图）、最高水面 5、
+#    量杯 C1/C2、初始红水 2 在 (0,1)、蓝水 1 在 (2,1)、C1 绿水 3
+curl -s localhost:8000/storage-experiments -H 'Content-Type: application/json' -d '{
+  "version":1,"name":"三(1)班蓄排",
+  "cells":[[0,1],[1,1],[2,1]],
+  "valves":["0,1|1,1","1,1|2,1"],
+  "max_surface":5,
+  "cups":[{"cup":"C1","capacity":20},{"cup":"C2","capacity":20}],
+  "initial_sources":{
+    "cells":{"0,1":{"red":2},"2,1":{"blue":1}},
+    "cups":{"C1":{"green":3}}}}'
+# -> {"experiment_id":"STR-1","valves":{"0,1|1,1":false,"1,1|2,1":true},
+#     "cells":{...每格 volume/sources...},"cups":{...},"components":[...]}
+
+# 2) 执行一步：打开关着的阀 1,1|2,1（三格并成一个水体），同时从 (0,1) 抽 1 到 C2。
+#    抽出水按“合并后、抽水前”的混合比例（红 2/3、蓝 1/3）计入 C2。
+curl -s localhost:8000/storage-experiments/STR-1/steps -H 'Content-Type: application/json' -d '{
+  "step":1,
+  "valve_changes":[{"edge":"1,1|2,1","closed":false}],
+  "pumps":[{"from":{"cell":"0,1"},"to":{"cup":"C2"},"amount":1}]}'
+# 同号同内容重送 -> 200 且 replayed:true；同号不同内容 / 跳步 -> 409
+
+# 3) 关阀切分：各格留住变更前自己的水量与份额
+curl -s localhost:8000/storage-experiments/STR-1/steps -H 'Content-Type: application/json' \
+  -d '{"step":2,"valve_changes":[{"edge":"0,1|1,1","closed":true}],"pumps":[]}'
+
+# 4) 查初始/任一步
+curl -s localhost:8000/storage-experiments/STR-1/steps/0
+curl -s localhost:8000/storage-experiments/STR-1/steps/1
+curl -s localhost:8000/storage-experiments/STR-1/steps
+curl -s localhost:8000/storage-experiments/STR-1
+
+# 5) 从第 1 步开两条分支，比较两种抽法（A 抽 1、B 抽 2 到 C1）
+curl -s localhost:8000/storage-experiments/STR-1/branch -d '{"from_step":1,"name":"抽法A"}'
+curl -s localhost:8000/storage-experiments/STR-1/branch -d '{"from_step":1,"name":"抽法B"}'
+# -> STR-2 / STR-3，各自 next_step=2
+curl -s localhost:8000/storage-experiments/STR-2/steps -d '{"step":2,
+  "pumps":[{"from":{"cell":"1,1"},"to":{"cup":"C1"},"amount":1}]}'
+curl -s localhost:8000/storage-experiments/STR-3/steps -d '{"step":2,
+  "pumps":[{"from":{"cell":"1,1"},"to":{"cup":"C1"},"amount":2}]}'
+# 原实验 STR-1 仍停在 next_step=3，历史可选
+```
+
+错误码沿用既有约定：输入/规则/规模校验失败 `400 ValidationError`；实验/步不存在
+`404 NotFoundError`；同号不同内容、跳步、同体内互泵、量杯自泵、超量取水、
+超容量/超最高水面等 `409 StateError`。
+
 ## 测试
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-共 65 个测试覆盖：淹水几何与堤门、改图最后操作胜出与冻结快照隔离、凭据真实性校验、
+共 97 个测试覆盖：淹水几何与堤门、改图最后操作胜出与冻结快照隔离、凭据真实性校验、
 同格去重与 FIFO、无交集并行出款、迟到实付与明确拒绝后的发票权、撤回/更正、
-台端宕机/响应丢失/双端重启下的幂等对账；以及新增的 36 个演练测试：
+台端宕机/响应丢失/双端重启下的幂等对账；36 个演练测试；以及新增的 32 个蓄排实验
+测试（`tests/test_storage_service.py` 30 + `tests/test_storage_api.py` 2）：开立
+平衡与超限拒绝、冻结初始阀态、关阀切分留水、开阀合并混匀、泵送按“阀后泵前”快照
+比例、同体互泵/量杯自泵/超量取水/超容拒绝、吸口高度累计约束、泵入超最高水面拒绝、
+分数精确与逐来源守恒、步号幂等/跳步/异内容拒绝、任一历史步与初始查询、双分支比较
+两种抽法、并发串行化与双实例重启续算。
+
+- `tests/test_storage_service.py`（30）：上述服务层规则与并发/重启；
+- `tests/test_storage_api.py`（2）：真实 HTTP 服务器上的老师完整流程与错误状态码。
+
+### 演练测试明细
 
 - `tests/test_drill_planner.py`（14）：逐拍规则语义、`(最后入所拍, 切门数)`
   字典序最优、检修门时序、道路容量错峰、容量/连通/拍数/规模上限、边键归一，
@@ -243,3 +376,9 @@ python3 -m unittest discover -s tests -v
   同拍并发单次生效与并发前缀不变量；
 - `tests/test_drill_api.py`（4）：真实 HTTP 服务器上的老师完整流程、
   修订→无解→改条件→重规划→续拍、错误状态码与并发重放。
+
+可复跑示例：
+
+```bash
+python3 examples/storage_walkthrough.py --port 8012   # 蓄排实验完整演示
+```

@@ -42,6 +42,15 @@
   GET  /plans/{pid}                     方案详情（逐拍门态/移动/入所指令 + 淹水预览）
   POST /drills/{did}/execute            按 {plan_id, beat} 执行一拍（同方案同拍重送返回原结果）
   GET  /drills/{did}/executions         已执行记录（按拍号）
+
+蓄排实验
+  POST /storage-experiments                         开立实验（冻结版+选格+联通阀+量杯+最高水面+初始示踪水）
+  GET  /storage-experiments                         实验列表
+  GET  /storage-experiments/{sid}                   实验当前状态（阀态/逐格水量/各杯水量/来源）
+  GET  /storage-experiments/{sid}/steps             历史步摘要
+  GET  /storage-experiments/{sid}/steps/{n}         第 n 步状态（0 = 初始状态）
+  POST /storage-experiments/{sid}/steps             执行一步 {step, valve_changes, pumps}
+  POST /storage-experiments/{sid}/branch            从已完成步（或初始）开新实验，试另一种做法
 """
 
 from __future__ import annotations
@@ -174,6 +183,23 @@ class _Handler(BaseHTTPRequestHandler):
             ("GET", r"^/plans/(?P<pid>[^/]+)$", lambda b, pid: s.get_plan(pid)),
             ("POST", r"^/drills/(?P<did>[^/]+)/execute$",
              lambda b, did: s.execute_drill_beat(did, b.get("plan_id"), b.get("beat"))),
+            # ------------------------------------------------------------ 蓄排实验
+            ("POST", r"^/storage-experiments$", lambda b: s.create_storage_experiment(
+                b.get("version"), b.get("cells"), b.get("valves"), b.get("max_surface"),
+                b.get("cups", []), b.get("initial_sources"), b.get("name"))),
+            ("GET", r"^/storage-experiments$", lambda b: s.list_storage_experiments()),
+            ("GET", r"^/storage-experiments/(?P<sid>[^/]+)$",
+             lambda b, sid: s.get_storage_experiment(sid)),
+            ("POST", r"^/storage-experiments/(?P<sid>[^/]+)/steps$",
+             lambda b, sid: s.execute_storage_step(
+                 sid, b.get("step"), b.get("valve_changes"), b.get("pumps"))),
+            ("GET", r"^/storage-experiments/(?P<sid>[^/]+)/steps$",
+             lambda b, sid: s.list_storage_steps(sid)),
+            ("GET", r"^/storage-experiments/(?P<sid>[^/]+)/steps/(?P<n>[^/]+)$",
+             lambda b, sid, n: s.get_storage_step(sid, n)),
+            ("POST", r"^/storage-experiments/(?P<sid>[^/]+)/branch$",
+             lambda b, sid: s.branch_storage_experiment(
+                 sid, b.get("from_step", 0), b.get("name"))),
             ("GET", r"^/drills/(?P<did>[^/]+)/executions$",
              lambda b, did: s.list_drill_executions(did)),
             ("POST", r"^/admin/reconcile$", lambda b: s.reconcile()),
